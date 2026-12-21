@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod desktop;
+mod history;
 mod model;
 mod planning;
 mod policy;

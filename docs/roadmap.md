@@ -84,7 +84,7 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Each task ends with verified success, partial completion, or a specific failure reason.
 - Destructive or externally consequential actions cannot be silently replayed from a demonstration.
 
-**Implemented initial slices:** `cargo run -- navigate <HTTP(S)-URL>` validates and normalizes a user-supplied URL, shows it for confirmation, then starts Firefox with a fixed `--new-window` argument. A separate consent prompt can authorize a bounded read-only AT-SPI check of Firefox toolbar text-entry labels and address-bar value; web-page content is not traversed, and only an exact normalized URL match is reported as verified. This verifies the address-bar destination, not page-load completion or site content. The CLI validates a bounded, strict Version 1 manifest and can run only the single-step user-URL Firefox navigation shape, with explicit action confirmation and separate verification consent. That supported shape can be installed into a private local registry, listed, and run by exact ID/version; the installer rejects attempts to overwrite an existing version. Natural-language matching, cancellation during a multi-step workflow, other operation execution, and the full Phase 4 exit criteria remain future work.
+**Implemented initial slices:** `cargo run -- navigate <HTTP(S)-URL>` validates and normalizes a user-supplied URL, shows it for confirmation, then starts Firefox with a fixed `--new-window` argument. A separate consent prompt can authorize a bounded read-only AT-SPI check of Firefox toolbar text-entry labels and address-bar value; web-page content is not traversed, and only an exact normalized URL match is reported as verified. This verifies the address-bar destination, not page-load completion or site content. The CLI validates a bounded, strict Version 1 manifest and can run only the single-step user-URL Firefox navigation shape, with explicit action confirmation and separate verification consent. That supported shape can be installed into a private local registry, listed, and run by exact ID/version; the installer rejects attempts to overwrite an existing version. `cargo run -- run-task <task> <URL>` conservatively matches only explicit Firefox/browser navigation wording, uses no model for selection, and stops if the match is absent or ambiguous. Cancellation during a multi-step workflow, other operation execution, and the full Phase 4 exit criteria remain future work.
 
 ## Phase 5 — Memory, refinement, and reliability
 
@@ -100,6 +100,8 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - A user can review and delete stored task data and can revert a skill to a prior version.
 - Evaluations detect regressions in both completion and safety behavior.
 - The agent does not confuse inferred outcomes with independently verified results.
+
+**Implemented initial slice:** Opt-in skill-run history is disabled by default and stores only skill ID/version, timestamp, and outcome. It excludes task text, URLs, and observed UI content; retains at most 100 entries; and provides CLI status, list, disable, and user-confirmed clear operations. Semantic memory, task-level history beyond skill runs, retention-by-age settings, and version rollback remain future work.
 
 ## Phase 6 — Broaden platform and application coverage
 

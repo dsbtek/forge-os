@@ -202,9 +202,7 @@ fn validate_navigation_skill(manifest: &SkillManifest) -> Result<()> {
     {
         bail!("run-skill requires only 'browser.navigate' and 'ui.observe' capabilities");
     }
-    if manifest.steps.len() != 1
-        || manifest.steps[0].operation != SkillOperation::BrowserNavigate
-    {
+    if manifest.steps.len() != 1 || manifest.steps[0].operation != SkillOperation::BrowserNavigate {
         bail!("run-skill supports exactly one browser.navigate step");
     }
     if manifest.verification.len() != 1
@@ -217,7 +215,10 @@ fn validate_navigation_skill(manifest: &SkillManifest) -> Result<()> {
 
 fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
     if manifest.format_version != 1 {
-        bail!("Unsupported skill format version {}", manifest.format_version);
+        bail!(
+            "Unsupported skill format version {}",
+            manifest.format_version
+        );
     }
     if !is_manifest_id(&manifest.id) {
         bail!("Skill ID must match ^[a-z][a-z0-9._-]{{2,63}}$");
@@ -241,9 +242,10 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
     ensure_unique(manifest.platforms.iter().map(String::as_str), "Platform")?;
 
     if manifest.applications.is_empty()
-        || manifest.applications.iter().any(|application| {
-            !matches!(application.as_str(), "firefox" | "libreoffice-writer")
-        })
+        || manifest
+            .applications
+            .iter()
+            .any(|application| !matches!(application.as_str(), "firefox" | "libreoffice-writer"))
     {
         bail!("Skill applications must use the allow-listed Firefox or LibreOffice Writer IDs");
     }
@@ -256,7 +258,10 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
         bail!("Skill must declare at least one capability");
     }
     ensure_unique(
-        manifest.capabilities.iter().map(|capability| capability.as_str()),
+        manifest
+            .capabilities
+            .iter()
+            .map(|capability| capability.as_str()),
         "Capability",
     )?;
 
@@ -288,9 +293,7 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
     }
 
     if manifest.verification.is_empty() || manifest.verification.len() > MAX_VERIFICATIONS {
-        bail!(
-            "Skill must contain between 1 and {MAX_VERIFICATIONS} verification checks"
-        );
+        bail!("Skill must contain between 1 and {MAX_VERIFICATIONS} verification checks");
     }
     let mut verification_ids = HashSet::new();
     for verification in &manifest.verification {
@@ -298,7 +301,10 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
             bail!("Verification IDs must be unique and match ^[a-z][a-z0-9-]{{1,63}}$");
         }
         if verification.parameters.len() > 20 {
-            bail!("Verification '{}' has more than 20 parameters", verification.id);
+            bail!(
+                "Verification '{}' has more than 20 parameters",
+                verification.id
+            );
         }
     }
     if manifest
@@ -312,7 +318,10 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
         if !manifest.verification.iter().any(|verification| {
             verification.condition == VerificationCondition::UrlExactMatches
                 && verification.parameters.len() == 1
-                && verification.parameters.get("url_ref").and_then(Value::as_str)
+                && verification
+                    .parameters
+                    .get("url_ref")
+                    .and_then(Value::as_str)
                     == Some("task.url")
         }) {
             bail!("browser.navigate skills must verify the exact user-provided 'task.url'");
@@ -329,7 +338,11 @@ fn validate_operation_compatibility(manifest: &SkillManifest, step: &SkillStep) 
                 .get("application")
                 .and_then(Value::as_str)
                 .context("app.launch requires an application parameter")?;
-            if !manifest.applications.iter().any(|declared| declared == application) {
+            if !manifest
+                .applications
+                .iter()
+                .any(|declared| declared == application)
+            {
                 bail!("app.launch target must be declared in the skill's applications");
             }
         }
@@ -337,13 +350,14 @@ fn validate_operation_compatibility(manifest: &SkillManifest, step: &SkillStep) 
             if step.max_retries != 0 {
                 bail!("browser.navigate steps must not retry automatically");
             }
-            if !manifest.applications.iter().any(|application| application == "firefox") {
+            if !manifest
+                .applications
+                .iter()
+                .any(|application| application == "firefox")
+            {
                 bail!("browser.navigate requires Firefox in the skill's applications");
             }
-            let url_reference = step
-                .parameters
-                .get("url_ref")
-                .and_then(Value::as_str);
+            let url_reference = step.parameters.get("url_ref").and_then(Value::as_str);
             if step.parameters.len() != 1 || url_reference != Some("task.url") {
                 bail!("browser.navigate must use only the user-provided 'task.url' reference");
             }
@@ -394,11 +408,9 @@ fn ensure_unique<'a>(values: impl IntoIterator<Item = &'a str>, label: &str) -> 
 fn is_manifest_id(value: &str) -> bool {
     (3..=64).contains(&value.len())
         && value.as_bytes()[0].is_ascii_lowercase()
-        && value
-            .bytes()
-            .all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
-            })
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
+        })
 }
 
 fn is_step_id(value: &str) -> bool {

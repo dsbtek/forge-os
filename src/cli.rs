@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use serde::Serialize;
 use std::{
@@ -7,8 +7,9 @@ use std::{
 };
 
 use crate::{
-    config::{Cli, Command, Settings},
+    config::{Cli, Command, HistoryCommand, Settings},
     desktop::{self, LaunchTarget, SemanticEvent},
+    history::{self, SkillRunOutcome},
     model::ModelClient,
     planning::Plan,
     policy::{missing_required_input, validate_plan_for_task},
@@ -55,6 +56,46 @@ pub async fn run() -> Result<()> {
             let path = skills::resolve_installed_skill(&id, &version)?;
             run_navigation_skill(&path, &url, Some((&id, &version))).await?;
         }
+        Command::RunTask { task, url } => {
+            let (skill, path) = skills::resolve_navigation_skill_for_task(&task)?;
+            eprintln!(
+                "Matched task to installed skill {}@{}.",
+                skill.id, skill.version
+            );
+            run_navigation_skill(&path, &url, Some((&skill.id, &skill.version))).await?;
+        }
+        Command::History { action } => match action {
+            HistoryCommand::Status => {
+                let (enabled, entries) = history::status()?;
+                println!(
+                    "Skill-run history is {}; {entries} record(s) stored.",
+                    if enabled { "enabled" } else { "disabled" }
+                );
+                println!("At most 100 entries are retained.");
+                println!("Only skill ID, version, timestamp, and outcome are stored.");
+            }
+            HistoryCommand::List => {
+                println!("{}", serde_json::to_string_pretty(&history::entries()?)?);
+            }
+            HistoryCommand::Enable => {
+                history::set_enabled(true)?;
+                println!("Skill-run history enabled. Only skill ID, version, timestamp, and outcome are stored; task text, URLs, and UI content are excluded. At most 100 entries are kept.");
+            }
+            HistoryCommand::Disable => {
+                history::set_enabled(false)?;
+                println!(
+                    "Skill-run history disabled. Existing entries are retained until cleared."
+                );
+            }
+            HistoryCommand::Clear => {
+                if confirm_history_clear()? {
+                    let removed = history::clear()?;
+                    println!("Deleted {removed} skill-run history record(s).");
+                } else {
+                    println!("History clear cancelled.");
+                }
+            }
+        },
         Command::Launch { application } => {
             if confirm_launch(application)? {
                 let pid = desktop::launch(application)?;
@@ -102,17 +143,19 @@ pub async fn run() -> Result<()> {
             let plan = if let Some(question) = missing_required_input(&task) {
                 Plan::needs_clarification(question)
             } else {
-                let model =
-                    ModelClient::new(Settings::from_values(&cli.llama_url, &cli.model)?)?;
+                let model = ModelClient::new(Settings::from_values(&cli.llama_url, &cli.model)?)?;
                 let proposal = model.plan(&task).await?;
                 validate_plan_for_task(&task, &proposal)?;
                 Plan::from(proposal)
             };
-            println!("{}", serde_json::to_string_pretty(&PlanOutput {
-                execution: "not_executed",
-                notice: "Planning only. ForgeOS did not interact with desktop applications.",
-                plan,
-            })?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&PlanOutput {
+                    execution: "not_executed",
+                    notice: "Planning only. ForgeOS did not interact with desktop applications.",
+                    plan,
+                })?
+            );
         }
     }
     Ok(())
@@ -128,10 +171,7 @@ fn confirm_launch(application: LaunchTarget) -> Result<bool> {
 }
 
 fn launch_confirmed(response: &str) -> bool {
-    matches!(
-        response.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    )
+    matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 fn confirm_navigation(url: &str) -> Result<bool> {
@@ -158,8 +198,25 @@ async fn run_navigation_skill(
     }
     let url = desktop::normalize_navigation_url(raw_url)?;
     if confirm_skill_navigation(&id, &version, &preconditions, &url)? {
-        execute_navigation(&url).await?;
+        match execute_navigation(&url).await {
+            Ok(outcome) => {
+                history::record_skill_run(&id, &version, outcome).context(
+                    "Skill navigation completed, but local history could not be updated",
+                )?;
+            }
+            Err(run_error) => {
+                if let Err(history_error) =
+                    history::record_skill_run(&id, &version, SkillRunOutcome::Failed)
+                {
+                    return Err(run_error).context(format!(
+                        "Could not record the failed skill run in local history: {history_error:#}"
+                    ));
+                }
+                return Err(run_error);
+            }
+        }
     } else {
+        history::record_skill_run(&id, &version, SkillRunOutcome::Cancelled)?;
         println!("Skill run cancelled.");
     }
     Ok(())
@@ -187,7 +244,7 @@ fn confirm_skill_navigation(
     Ok(launch_confirmed(&response))
 }
 
-async fn execute_navigation(url: &str) -> Result<()> {
+async fn execute_navigation(url: &str) -> Result<SkillRunOutcome> {
     let pid = desktop::navigate(url)?;
     if confirm_navigation_verification(url)? {
         let verification = desktop::verify_navigation(url)
@@ -198,22 +255,40 @@ async fn execute_navigation(url: &str) -> Result<()> {
                 )
             })?;
         match verification {
-            desktop::NavigationVerification::Verified => println!(
-                "Firefox's address bar exactly matches the requested URL; URL verification passed. No further actions were taken."
-            ),
-            desktop::NavigationVerification::Mismatch => println!(
-                "Firefox's address bar did not match the requested URL; navigation is unverified. No further actions were taken."
-            ),
-            desktop::NavigationVerification::AddressBarNotFound => println!(
-                "Could not identify Firefox's accessible address bar; navigation is unverified. No further actions were taken."
-            ),
+            desktop::NavigationVerification::Verified => {
+                println!(
+                    "Firefox's address bar exactly matches the requested URL; URL verification passed. No further actions were taken."
+                );
+                Ok(SkillRunOutcome::UrlVerified)
+            }
+            desktop::NavigationVerification::Mismatch => {
+                println!(
+                    "Firefox's address bar did not match the requested URL; navigation is unverified. No further actions were taken."
+                );
+                Ok(SkillRunOutcome::UrlMismatch)
+            }
+            desktop::NavigationVerification::AddressBarNotFound => {
+                println!(
+                    "Could not identify Firefox's accessible address bar; navigation is unverified. No further actions were taken."
+                );
+                Ok(SkillRunOutcome::AddressBarNotFound)
+            }
         }
     } else {
         println!(
             "Spawned Firefox navigation process (PID {pid}). Verification was declined; no further actions were taken."
         );
+        Ok(SkillRunOutcome::VerificationDeclined)
     }
-    Ok(())
+}
+
+fn confirm_history_clear() -> Result<bool> {
+    eprint!("Delete all stored skill-run history? This cannot be undone. [y/N] ");
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(launch_confirmed(&response))
 }
 
 fn confirm_navigation_verification(url: &str) -> Result<bool> {
@@ -240,10 +315,7 @@ fn confirm_observation(application: LaunchTarget) -> Result<bool> {
 }
 
 fn observation_confirmed(response: &str) -> bool {
-    matches!(
-        response.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    )
+    matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 fn confirm_teaching(application: LaunchTarget) -> Result<bool> {
@@ -310,7 +382,9 @@ fn review_and_save_teaching_trace(
     }
 
     let name = loop {
-        eprint!("Name this reference-only teaching draft (max 120 characters; cancel to discard): ");
+        eprint!(
+            "Name this reference-only teaching draft (max 120 characters; cancel to discard): "
+        );
         io::stderr().flush()?;
         let mut response = String::new();
         if io::stdin().read_line(&mut response)? == 0 {
@@ -327,8 +401,7 @@ fn review_and_save_teaching_trace(
         }
     };
 
-    let draft: skills::TeachingDraft =
-        skills::new_teaching_draft(name, application, reviewed)?;
+    let draft: skills::TeachingDraft = skills::new_teaching_draft(name, application, reviewed)?;
     println!("Reviewed reference-only draft preview:");
     println!("{}", serde_json::to_string_pretty(&draft)?);
     eprint!("Save this non-executable draft locally? [y/N] ");

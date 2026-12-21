@@ -32,6 +32,10 @@ pub fn resolve_installed_skill(id: &str, version: &str) -> Result<PathBuf> {
     resolve_installed_skill_at(&skills_directory()?, id, version)
 }
 
+pub fn resolve_navigation_skill_for_task(task: &str) -> Result<(InstalledSkill, PathBuf)> {
+    resolve_navigation_skill_for_task_at(task, &skills_directory()?)
+}
+
 fn install_navigation_skill_at(path: &Path, directory: &Path) -> Result<InstalledSkill> {
     let (id, version, contents) = load_navigation_skill_file(path)?;
     ensure_private_directory(directory, "skill registry")?;
@@ -131,10 +135,54 @@ fn skills_directory() -> Result<PathBuf> {
 fn resolve_installed_skill_at(directory: &Path, id: &str, version: &str) -> Result<PathBuf> {
     list_installed_skills_at(directory)?
         .into_iter()
-        .find_map(|(skill, path)| {
-            (skill.id == id && skill.version == version).then_some(path)
-        })
+        .find_map(|(skill, path)| (skill.id == id && skill.version == version).then_some(path))
         .with_context(|| format!("No installed skill matches {id}@{version}"))
+}
+
+fn resolve_navigation_skill_for_task_at(
+    task: &str,
+    directory: &Path,
+) -> Result<(InstalledSkill, PathBuf)> {
+    if !is_supported_navigation_task(task) {
+        bail!("No supported skill matches this task. Current task matching only supports explicit Firefox/browser navigation requests.");
+    }
+
+    let candidates = list_installed_skills_at(directory)?;
+    match candidates.as_slice() {
+        [] => bail!("No supported navigation skills are installed"),
+        [(skill, path)] => Ok((
+            InstalledSkill {
+                id: skill.id.clone(),
+                version: skill.version.clone(),
+            },
+            path.clone(),
+        )),
+        _ => {
+            let versions = candidates
+                .iter()
+                .map(|(skill, _)| format!("{}@{}", skill.id, skill.version))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "Task matches multiple installed navigation skill versions ({versions}); choose one with run-installed-skill"
+            )
+        }
+    }
+}
+
+fn is_supported_navigation_task(task: &str) -> bool {
+    let words: Vec<_> = task
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let requests_navigation = words
+        .iter()
+        .any(|word| matches!(word.as_str(), "open" | "navigate" | "visit" | "browse"));
+    let identifies_browser = words
+        .iter()
+        .any(|word| matches!(word.as_str(), "firefox" | "browser"));
+    requests_navigation && identifies_browser
 }
 
 #[cfg(test)]
@@ -149,6 +197,7 @@ mod tests {
 
     use super::{
         install_navigation_skill_at, list_installed_skills_at, resolve_installed_skill_at,
+        resolve_navigation_skill_for_task_at,
     };
 
     fn test_directory() -> PathBuf {
@@ -224,11 +273,7 @@ mod tests {
                 0
             );
             assert_eq!(
-                fs::metadata(&listed[0].1)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o077,
+                fs::metadata(&listed[0].1).unwrap().permissions().mode() & 0o077,
                 0
             );
         }
@@ -254,7 +299,40 @@ mod tests {
     #[test]
     fn empty_registry_lists_no_skills() {
         let root = test_directory();
-        assert!(list_installed_skills_at(&root.join("missing")).unwrap().is_empty());
+        assert!(list_installed_skills_at(&root.join("missing"))
+            .unwrap()
+            .is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn task_matching_requires_explicit_supported_navigation_intent() {
+        let root = test_directory();
+        let source = root.join("source.json");
+        let registry = root.join("registry");
+        fs::write(&source, navigation_manifest("1.0.0")).unwrap();
+        install_navigation_skill_at(&source, &registry).unwrap();
+
+        assert!(resolve_navigation_skill_for_task_at("Open Firefox", &registry).is_ok());
+        assert!(resolve_navigation_skill_for_task_at("Open Writer", &registry).is_err());
+        assert!(
+            resolve_navigation_skill_for_task_at("Submit this form in Firefox", &registry).is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn task_matching_refuses_ambiguous_installed_versions() {
+        let root = test_directory();
+        let source = root.join("source.json");
+        let next_source = root.join("source-next.json");
+        let registry = root.join("registry");
+        fs::write(&source, navigation_manifest("1.0.0")).unwrap();
+        fs::write(&next_source, navigation_manifest("2.0.0")).unwrap();
+        install_navigation_skill_at(&source, &registry).unwrap();
+        install_navigation_skill_at(&next_source, &registry).unwrap();
+
+        assert!(resolve_navigation_skill_for_task_at("Navigate Firefox", &registry).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

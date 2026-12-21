@@ -56,6 +56,18 @@ pub enum Command {
         /// User-provided HTTP(S) URL for the skill
         url: String,
     },
+    /// Match a supported installed skill to an explicit browser-navigation task
+    RunTask {
+        /// Natural-language task description
+        task: String,
+        /// User-provided HTTP(S) URL for the skill
+        url: String,
+    },
+    /// Inspect or manage opt-in local execution history
+    History {
+        #[command(subcommand)]
+        action: HistoryCommand,
+    },
     /// Ask for confirmation, then launch one allow-listed application
     Launch {
         #[arg(value_enum)]
@@ -81,6 +93,20 @@ pub enum Command {
         /// The computer task to plan
         task: String,
     },
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum HistoryCommand {
+    /// Show whether history is enabled and how many entries are stored
+    Status,
+    /// Print saved skill-run metadata
+    List,
+    /// Enable recording metadata for future skill runs
+    Enable,
+    /// Disable recording without deleting existing entries
+    Disable,
+    /// Delete all saved history entries
+    Clear,
 }
 
 pub struct Settings {
@@ -114,8 +140,8 @@ impl Settings {
 }
 
 fn validate_base_url(raw_url: &str) -> Result<Url> {
-    let mut url = Url::parse(raw_url)
-        .context("LLAMA_BASE_URL must be an absolute HTTP or HTTPS URL")?;
+    let mut url =
+        Url::parse(raw_url).context("LLAMA_BASE_URL must be an absolute HTTP or HTTPS URL")?;
 
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()

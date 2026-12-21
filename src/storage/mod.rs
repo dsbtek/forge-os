@@ -9,11 +9,11 @@ use anyhow::{bail, Context, Result};
 pub fn data_home_directory() -> Result<PathBuf> {
     let data_home = match env::var_os("XDG_DATA_HOME") {
         Some(path) => PathBuf::from(path),
-        None => PathBuf::from(
-            env::var_os("HOME").context("Neither XDG_DATA_HOME nor HOME is set")?,
-        )
-        .join(".local")
-        .join("share"),
+        None => {
+            PathBuf::from(env::var_os("HOME").context("Neither XDG_DATA_HOME nor HOME is set")?)
+                .join(".local")
+                .join("share")
+        }
     };
     if !data_home.is_absolute() {
         bail!("XDG_DATA_HOME must be an absolute path");
@@ -33,9 +33,8 @@ pub fn ensure_private_directory(path: &Path, purpose: &str) -> Result<()> {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => {
-            return Err(error).with_context(|| {
-                format!("Could not create private {purpose} directory")
-            });
+            return Err(error)
+                .with_context(|| format!("Could not create private {purpose} directory"));
         }
     }
 

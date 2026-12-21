@@ -1,6 +1,5 @@
 use std::{
     fs,
-    fs::File,
     io::Write,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
@@ -57,7 +56,10 @@ pub fn new_teaching_draft(
     if events.iter().any(|event| {
         event.kind.chars().count() > 32
             || event.role.chars().count() > 80
-            || event.name.as_ref().is_some_and(|name| name.chars().count() > 160)
+            || event
+                .name
+                .as_ref()
+                .is_some_and(|name| name.chars().count() > 160)
             || event
                 .detail
                 .as_ref()
@@ -134,7 +136,10 @@ mod tests {
 
     #[test]
     fn validates_and_trims_draft_names() {
-        assert_eq!(validate_draft_name("  Browser flow  ").unwrap(), "Browser flow");
+        assert_eq!(
+            validate_draft_name("  Browser flow  ").unwrap(),
+            "Browser flow"
+        );
         assert!(validate_draft_name("   ").is_err());
         assert!(validate_draft_name("name\nwith newline").is_err());
         assert!(validate_draft_name(&"x".repeat(121)).is_err());

@@ -22,6 +22,7 @@ src/
 │   └── teaching.rs         # Reviewable, non-executable local trace drafts
 ├── storage/
 │   └── mod.rs              # Private XDG data paths and file creation helpers
+├── history.rs              # Opt-in, bounded metadata-only skill-run history
 ├── model/
 │   ├── mod.rs
 │   ├── client.rs           # Local OpenAI-compatible HTTP client
