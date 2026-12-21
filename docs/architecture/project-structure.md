@@ -1,6 +1,6 @@
 # ForgeOS Project Structure
 
-The project is organized by responsibility so the model can propose work without owning desktop permissions or application execution. The CLI, configuration, local model client, planning validation, placeholder skill catalog, and explicitly confirmed Linux application launcher are implemented. UI observation, interaction, and persistence remain future work.
+The project is organized by responsibility so the model can propose work without owning desktop permissions or application execution. The CLI, configuration, local model client, planning validation, placeholder skill catalog, explicitly confirmed Linux application launcher, and consent-gated read-only AT-SPI observation are implemented. UI interaction and persistence remain future work.
 
 ## Current Rust layout
 
@@ -11,7 +11,9 @@ src/
 ├── config.rs               # Environment and model-server settings
 ├── desktop/
 │   ├── mod.rs              # Allow-listed launch targets and platform dispatch
-│   └── linux.rs            # Fixed Linux executable/argument mappings
+│   ├── linux.rs            # Fixed Linux executable/argument mappings
+│   └── linux/
+│       └── accessibility.rs # Consent-gated, bounded AT-SPI observation
 ├── model/
 │   ├── mod.rs
 │   ├── client.rs           # Local OpenAI-compatible HTTP client
@@ -37,7 +39,7 @@ src/
 │   ├── mod.rs              # Typed adapter interface; no model-provided commands
 │   ├── linux.rs            # Linux adapter composition and allow-listed launcher
 │   └── linux/
-│       ├── accessibility.rs # AT-SPI2 observation and control
+│       ├── accessibility.rs # AT-SPI2 observation; interaction remains future work
 │       ├── firefox.rs      # Firefox-specific operations
 │       └── writer.rs       # LibreOffice Writer-specific operations
 ├── skills/

@@ -5,7 +5,7 @@ use std::io::{self, Write};
 
 use crate::{
     config::{Cli, Command, Settings},
-    desktop::{self, LaunchTarget},
+    desktop::{self, LaunchTarget, Observation},
     model::ModelClient,
     planning::Plan,
     policy::{missing_required_input, validate_plan_for_task},
@@ -32,6 +32,14 @@ pub async fn run() -> Result<()> {
                 );
             } else {
                 println!("Launch cancelled.");
+            }
+        }
+        Command::Observe { application } => {
+            if confirm_observation(application)? {
+                let observation = desktop::observe(application).await?;
+                println!("{}", serde_json::to_string_pretty(&observation)?);
+            } else {
+                println!("Observation cancelled.");
             }
         }
         Command::Plan { task } => {
@@ -73,6 +81,25 @@ fn launch_confirmed(response: &str) -> bool {
     )
 }
 
+fn confirm_observation(application: LaunchTarget) -> Result<bool> {
+    eprint!(
+        "Read accessible names and roles in the active {} window? UI labels may contain private information. ForgeOS will not store or send the result. [y/N] ",
+        application.display_name()
+    );
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(observation_confirmed(&response))
+}
+
+fn observation_confirmed(response: &str) -> bool {
+    matches!(
+        response.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    )
+}
+
 #[derive(Serialize)]
 struct PlanOutput {
     execution: &'static str,
@@ -82,7 +109,7 @@ struct PlanOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::launch_confirmed;
+    use super::{launch_confirmed, observation_confirmed};
 
     #[test]
     fn launch_requires_explicit_yes() {
@@ -90,5 +117,13 @@ mod tests {
         assert!(launch_confirmed("YES\n"));
         assert!(!launch_confirmed(""));
         assert!(!launch_confirmed("no\n"));
+    }
+
+    #[test]
+    fn observation_requires_explicit_yes() {
+        assert!(observation_confirmed("y\n"));
+        assert!(observation_confirmed("YES\n"));
+        assert!(!observation_confirmed(""));
+        assert!(!observation_confirmed("no\n"));
     }
 }

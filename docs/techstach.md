@@ -101,7 +101,7 @@ Changes to permissions or verification requirements should be reviewed as meanin
 ## Delivery order
 
 1. Rust task lifecycle, model gateway, structured plans, and policy boundary.
-2. One-platform application launching and state observation.
+2. One-platform application launching and bounded, consent-gated state observation.
 3. Explicit teaching, inspectable local skills, and local persistence.
 4. Controlled replay, task-specific verification, cancellation, and recovery.
 5. Additional adapters and optional memory retrieval based on measured needs.

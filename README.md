@@ -367,7 +367,11 @@ Copy `.env.example` to `.env` for local model configuration. Keep `.env` private
 cargo run -- check-model
 cargo run -- launch firefox
 cargo run -- launch writer
+cargo run -- observe firefox
+cargo run -- observe writer
 cargo run -- plan "Open Firefox and navigate to the page I specify"
 ```
+
+Observation asks for separate consent, then reads a bounded list of accessible names and roles from the selected application's active window. UI labels can contain private information; ForgeOS does not store or send the result. Observation is read-only and does not click, type, or capture screenshots.
 
 See the [project structure](./docs/architecture/project-structure.md) for the module layout and planned adapter boundaries, and the [Phase 0 specifications](./docs/phase-0/README.md) for the initial platform and safety scope.

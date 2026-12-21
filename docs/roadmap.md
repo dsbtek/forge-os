@@ -43,13 +43,13 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Prefer application APIs, accessibility/UI automation interfaces, or other stable semantic controls over blind coordinate replay.
 - Add foreground-app checks, timeouts, cancellation, and safe handling for missing or unexpected UI state.
 
-**Implemented initial slice:** `cargo run -- launch firefox` and `cargo run -- launch writer` start fixed allow-listed executables after an interactive confirmation. This does not yet observe or control application UI.
+**Implemented initial slices:** `cargo run -- launch firefox` and `cargo run -- launch writer` start fixed allow-listed executables after an interactive confirmation. `cargo run -- observe firefox` and `cargo run -- observe writer` ask separately for consent, then read a bounded set of accessible names and roles from the selected application's active window. Observation is local, read-only, and not stored or sent to the model; clicking and typing remain disabled.
 
 **Exit criteria**
 
 - A user can request an allowed application launch and see which application ForgeOS intends to open.
 - Unsupported applications and launch requests outside the configured policy fail clearly without attempting execution.
-- The agent can observe enough application state to distinguish a ready screen from a failed or unexpected launch.
+- The agent can observe a bounded accessibility tree for the selected application's active window; readiness verification remains future work.
 
 ## Phase 3 — Explicit teaching and local skill capture
 

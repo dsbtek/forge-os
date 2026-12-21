@@ -11,7 +11,7 @@ Unknown capabilities and unavailable controls are denied. A denial must be visib
 | Scope | Meaning | Default |
 | --- | --- | --- |
 | `app.launch` | Launch an allow-listed desktop application | Ask before launch |
-| `ui.observe` | Read accessible state from the active, task-approved application | Ask when teaching or execution begins |
+| `ui.observe` | Read accessible state from the active, task-approved application | Ask before each observation |
 | `ui.activate` | Activate a specific observed control | Ask per task; sensitive actions still require confirmation |
 | `ui.type_text` | Enter user-provided or reviewed text in a specific control | Ask per task; never read clipboard implicitly |
 | `browser.navigate` | Navigate Firefox to an explicitly supplied or reviewed URL | Ask per task |
@@ -41,6 +41,7 @@ The action category is determined by the runtime policy, not by model self-class
 - Teaching starts only after an explicit user command and shows a persistent active indicator.
 - The user can pause or stop teaching immediately; stopping also stops further capture.
 - Capture is limited to the selected application and the minimum structured observations needed to form a workflow.
+- A one-shot observation reads only a bounded set of accessible names and roles from the selected application's active window. UI labels may contain private information; show that warning before consent. Do not store the result or send it to the model.
 - Do not collect global keystrokes, clipboard contents, passwords, hidden windows, or background activity.
 - Do not save raw screenshots by default. If a future feature needs them, it requires separate per-session consent and an explicit review/redaction step.
 - Before a demonstration becomes a skill, let the user inspect, redact, rename, save, or discard it.

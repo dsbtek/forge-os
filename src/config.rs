@@ -29,6 +29,11 @@ pub enum Command {
         #[arg(value_enum)]
         application: crate::desktop::LaunchTarget,
     },
+    /// Ask for consent, then observe a bounded accessibility tree for an app's active window
+    Observe {
+        #[arg(value_enum)]
+        application: crate::desktop::LaunchTarget,
+    },
     /// Ask the model for a structured plan without executing actions
     Plan {
         /// The computer task to plan
