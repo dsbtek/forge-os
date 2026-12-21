@@ -32,6 +32,15 @@ pub async fn run() -> Result<()> {
                 step_count
             );
         }
+        Command::RunSkill { path, url } => {
+            let (id, version, preconditions) = skills::validate_navigation_skill_file(&path)?;
+            let url = desktop::normalize_navigation_url(&url)?;
+            if confirm_skill_navigation(&id, &version, &preconditions, &url)? {
+                execute_navigation(&url).await?;
+            } else {
+                println!("Skill run cancelled.");
+            }
+        }
         Command::Launch { application } => {
             if confirm_launch(application)? {
                 let pid = desktop::launch(application)?;
@@ -46,31 +55,7 @@ pub async fn run() -> Result<()> {
         Command::Navigate { url } => {
             let url = desktop::normalize_navigation_url(&url)?;
             if confirm_navigation(&url)? {
-                let pid = desktop::navigate(&url)?;
-                if confirm_navigation_verification(&url)? {
-                    let verification = desktop::verify_navigation(&url)
-                        .await
-                        .map_err(|error| {
-                            anyhow::anyhow!(
-                                "Firefox navigation process (PID {pid}) was spawned, but URL verification failed: {error:#}"
-                            )
-                        })?;
-                    match verification {
-                        desktop::NavigationVerification::Verified => println!(
-                            "Firefox's address bar exactly matches the requested URL; URL verification passed. No further actions were taken."
-                        ),
-                        desktop::NavigationVerification::Mismatch => println!(
-                            "Firefox's address bar did not match the requested URL; navigation is unverified. No further actions were taken."
-                        ),
-                        desktop::NavigationVerification::AddressBarNotFound => println!(
-                            "Could not identify Firefox's accessible address bar; navigation is unverified. No further actions were taken."
-                        ),
-                    }
-                } else {
-                    println!(
-                        "Spawned Firefox navigation process (PID {pid}). Verification was declined; no further actions were taken."
-                    );
-                }
+                execute_navigation(&url).await?;
             } else {
                 println!("Navigation cancelled.");
             }
@@ -144,6 +129,57 @@ fn confirm_navigation(url: &str) -> Result<bool> {
     let mut response = String::new();
     io::stdin().read_line(&mut response)?;
     Ok(launch_confirmed(&response))
+}
+
+fn confirm_skill_navigation(
+    id: &str,
+    version: &str,
+    preconditions: &[String],
+    url: &str,
+) -> Result<bool> {
+    eprintln!("Validated skill {id}@{version}");
+    eprintln!("Plan: open the supplied URL in a new Firefox window, then offer separate URL-bar verification.");
+    eprintln!(
+        "Declared preconditions: {}",
+        serde_json::to_string(preconditions)?
+    );
+    eprint!(
+        "Confirm the declared preconditions are met. Opening {url} may contact a site, follow redirects, or initiate a download according to Firefox settings. ForgeOS will not enter data or submit forms. Continue? [y/N] "
+    );
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(launch_confirmed(&response))
+}
+
+async fn execute_navigation(url: &str) -> Result<()> {
+    let pid = desktop::navigate(url)?;
+    if confirm_navigation_verification(url)? {
+        let verification = desktop::verify_navigation(url)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Firefox navigation process (PID {pid}) was spawned, but URL verification failed: {error:#}"
+                )
+            })?;
+        match verification {
+            desktop::NavigationVerification::Verified => println!(
+                "Firefox's address bar exactly matches the requested URL; URL verification passed. No further actions were taken."
+            ),
+            desktop::NavigationVerification::Mismatch => println!(
+                "Firefox's address bar did not match the requested URL; navigation is unverified. No further actions were taken."
+            ),
+            desktop::NavigationVerification::AddressBarNotFound => println!(
+                "Could not identify Firefox's accessible address bar; navigation is unverified. No further actions were taken."
+            ),
+        }
+    } else {
+        println!(
+            "Spawned Firefox navigation process (PID {pid}). Verification was declined; no further actions were taken."
+        );
+    }
+    Ok(())
 }
 
 fn confirm_navigation_verification(url: &str) -> Result<bool> {

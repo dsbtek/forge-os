@@ -105,7 +105,7 @@ For the first browser-navigation manifest supported by the runtime, `browser.nav
 - A skill update that changes capabilities, preconditions, or verification is a behavior change and requires user review.
 - Treat user-authored and imported manifests as untrusted until parsed, validated, and reviewed.
 
-## Current validation command
+## Current validation and run commands
 
 The CLI can validate a bounded, strict Version 1 JSON manifest without installing or executing it:
 
@@ -113,7 +113,15 @@ The CLI can validate a bounded, strict Version 1 JSON manifest without installin
 cargo run -- validate-skill ./my-skill.json
 ```
 
-The current validator enforces the schema's structural limits, allow-listed Linux applications, declared capabilities, operation/application compatibility, and the task-provided URL reference for navigation skills. It rejects symlink manifest files and files larger than 64 KiB. It does not convert teaching traces or enable skill replay.
+The supported navigation shape can be run with a user-supplied URL:
+
+```sh
+cargo run -- run-skill ./my-skill.json "https://example.com"
+```
+
+Each run requires confirmation after showing the action and declared preconditions; the user must confirm those preconditions are met. Address-bar observation is a separate consent step. This command does not install the file, match natural-language tasks, or execute any other operation.
+
+The current validator enforces the schema's structural limits, allow-listed Linux applications, declared capabilities, operation/application compatibility, and the task-provided URL reference for navigation skills. It rejects symlink manifest files and files larger than 64 KiB. It does not convert teaching traces. The separate `run-skill` command supports only the single-step Firefox navigation shape below; it does not execute other Version 1 operations.
 
 The currently supported navigation shape is:
 

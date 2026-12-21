@@ -136,6 +136,17 @@ impl SkillCapability {
 }
 
 pub fn validate_manifest_file(path: &Path) -> Result<(String, String, usize)> {
+    let manifest = read_manifest_file(path)?;
+    Ok((manifest.id, manifest.version, manifest.steps.len()))
+}
+
+pub fn validate_navigation_skill_file(path: &Path) -> Result<(String, String, Vec<String>)> {
+    let manifest = read_manifest_file(path)?;
+    validate_navigation_skill(&manifest)?;
+    Ok((manifest.id, manifest.version, manifest.preconditions))
+}
+
+fn read_manifest_file(path: &Path) -> Result<SkillManifest> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("Could not inspect {}", path.display()))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -147,9 +158,7 @@ pub fn validate_manifest_file(path: &Path) -> Result<(String, String, usize)> {
 
     let contents = fs::read(path)
         .with_context(|| format!("Could not read skill manifest {}", path.display()))?;
-    let manifest =
-        parse_manifest(&contents).with_context(|| format!("Invalid skill manifest {}", path.display()))?;
-    Ok((manifest.id, manifest.version, manifest.steps.len()))
+    parse_manifest(&contents).with_context(|| format!("Invalid skill manifest {}", path.display()))
 }
 
 fn parse_manifest(contents: &[u8]) -> Result<SkillManifest> {
@@ -160,6 +169,34 @@ fn parse_manifest(contents: &[u8]) -> Result<SkillManifest> {
         serde_json::from_slice(contents).context("Skill manifest must be valid Version 1 JSON")?;
     validate_manifest(&manifest)?;
     Ok(manifest)
+}
+
+fn validate_navigation_skill(manifest: &SkillManifest) -> Result<()> {
+    if manifest.platforms.len() != 1 || manifest.platforms[0] != "linux" {
+        bail!("run-skill currently supports Linux manifests only");
+    }
+    if manifest.applications.len() != 1 || manifest.applications[0] != "firefox" {
+        bail!("run-skill currently supports Firefox-only manifests");
+    }
+    if manifest.capabilities.len() != 2
+        || !manifest
+            .capabilities
+            .contains(&SkillCapability::BrowserNavigate)
+        || !manifest.capabilities.contains(&SkillCapability::UiObserve)
+    {
+        bail!("run-skill requires only 'browser.navigate' and 'ui.observe' capabilities");
+    }
+    if manifest.steps.len() != 1
+        || manifest.steps[0].operation != SkillOperation::BrowserNavigate
+    {
+        bail!("run-skill supports exactly one browser.navigate step");
+    }
+    if manifest.verification.len() != 1
+        || manifest.verification[0].condition != VerificationCondition::UrlExactMatches
+    {
+        bail!("run-skill requires exactly one url_exact_matches verification");
+    }
+    Ok(())
 }
 
 fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
@@ -381,7 +418,7 @@ fn is_semver(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_manifest, SkillOperation};
+    use super::{parse_manifest, validate_navigation_skill, SkillOperation};
     use serde_json::{json, Value};
 
     fn valid_manifest() -> Value {
@@ -415,6 +452,7 @@ mod tests {
         let contents = serde_json::to_vec(&valid_manifest()).unwrap();
         let manifest = parse_manifest(&contents).unwrap();
         assert_eq!(manifest.steps[0].operation, SkillOperation::BrowserNavigate);
+        assert!(validate_navigation_skill(&manifest).is_ok());
     }
 
     #[test]
@@ -448,6 +486,19 @@ mod tests {
         let mut manifest = valid_manifest();
         manifest["verification"][0]["condition"] = json!("url_origin_matches");
         assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+    }
+
+    #[test]
+    fn runner_rejects_manifests_with_multiple_actions() {
+        let mut manifest = valid_manifest();
+        manifest["steps"].as_array_mut().unwrap().push(json!({
+            "id": "observe-firefox",
+            "operation": "ui.observe",
+            "parameters": {},
+            "max_retries": 0
+        }));
+        let manifest = parse_manifest(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(validate_navigation_skill(&manifest).is_err());
     }
 
     #[test]

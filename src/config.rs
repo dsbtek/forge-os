@@ -33,6 +33,13 @@ pub enum Command {
         /// Path to a JSON skill manifest
         path: PathBuf,
     },
+    /// Run a validated single-step Firefox navigation skill
+    RunSkill {
+        /// Path to a JSON skill manifest
+        path: PathBuf,
+        /// User-provided HTTP(S) URL for the skill
+        url: String,
+    },
     /// Ask for confirmation, then launch one allow-listed application
     Launch {
         #[arg(value_enum)]

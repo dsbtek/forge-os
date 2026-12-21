@@ -359,13 +359,14 @@ The first implementation milestone should be the local Rust execution and verifi
 
 ## Current CLI prototype
 
-The Rust CLI checks the configured model server, lists planned capabilities, requests a structured task plan, launches allow-listed applications after confirmation, supports consent-gated observation and teaching traces, and can open a user-supplied URL in Firefox after showing it for confirmation. Model-generated plans and teaching traces still do not execute; clicking and typing remain disabled.
+The Rust CLI checks the configured model server, lists planned capabilities, requests a structured task plan, launches allow-listed applications after confirmation, supports consent-gated observation and teaching traces, and can open a user-supplied URL in Firefox after confirmation. A validated saved manifest can run only the single-step Firefox navigation workflow. Model-generated plans and teaching traces still do not execute; clicking and typing remain disabled.
 
 Copy `.env.example` to `.env` for local model configuration. Keep `.env` private; it is ignored by Git. Then run:
 
 ```sh
 cargo run -- check-model
 cargo run -- validate-skill ./my-skill.json
+cargo run -- run-skill ./my-skill.json "https://example.com"
 cargo run -- launch firefox
 cargo run -- launch writer
 cargo run -- navigate "https://example.com"
@@ -383,5 +384,7 @@ Teaching also requires explicit consent. It records only target-app focus, state
 `navigate` accepts only HTTP(S) URLs without embedded credentials and requires confirmation for each request. The URL is passed to Firefox as a process argument, so avoid including secrets in it. Firefox may follow redirects or initiate downloads according to its settings. After navigation, a separate consent prompt offers a bounded AT-SPI check of Firefox toolbar text-entry labels and the address-bar value; web-page content is not traversed. ForgeOS does not store or send the observed value; verification succeeds only when the normalized address-bar value exactly matches the requested URL. This verifies the address-bar destination, not page-load completion or site content. If the bar cannot be identified or differs, the result remains unverified. ForgeOS does not fill or submit forms.
 
 `validate-skill` checks a Version 1 manifest's structure and safety constraints only; it does not install or run the skill. User-authored manifests and teaching traces remain separate, and teaching traces remain non-executable.
+
+`run-skill` accepts only a manifest containing exactly one `browser.navigate` step with the `task.url` input reference and exact URL verification. It displays the validated skill ID, declared preconditions, and action for confirmation; the user must confirm the preconditions are met. Address-bar verification requires separate consent. Other operations are rejected for execution.
 
 See the [project structure](./docs/architecture/project-structure.md) for the module layout and planned adapter boundaries, and the [Phase 0 specifications](./docs/phase-0/README.md) for the initial platform and safety scope.
