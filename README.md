@@ -365,6 +365,7 @@ Copy `.env.example` to `.env` for local model configuration. Keep `.env` private
 
 ```sh
 cargo run -- check-model
+cargo run -- validate-skill ./my-skill.json
 cargo run -- launch firefox
 cargo run -- launch writer
 cargo run -- navigate "https://example.com"
@@ -380,5 +381,7 @@ Observation asks for separate consent, then reads a bounded list of accessible n
 Teaching also requires explicit consent. It records only target-app focus, state, selection, and accessibility-tree events in the active window. Accessible names may contain private or typed text; each name is redacted by default during review. Use `pause`, `resume`, `stop`, or `cancel` in the terminal. Only a reviewed draft explicitly approved for saving is written under `$XDG_DATA_HOME/forgeos/teaching-drafts/` (or `~/.local/share/forgeos/teaching-drafts/`). These reference traces are marked non-executable and are not yet V1 skill manifests.
 
 `navigate` accepts only HTTP(S) URLs without embedded credentials and requires confirmation for each request. The URL is passed to Firefox as a process argument, so avoid including secrets in it. Firefox may follow redirects or initiate downloads according to its settings. After navigation, a separate consent prompt offers a bounded AT-SPI check of Firefox toolbar text-entry labels and the address-bar value; web-page content is not traversed. ForgeOS does not store or send the observed value; verification succeeds only when the normalized address-bar value exactly matches the requested URL. This verifies the address-bar destination, not page-load completion or site content. If the bar cannot be identified or differs, the result remains unverified. ForgeOS does not fill or submit forms.
+
+`validate-skill` checks a Version 1 manifest's structure and safety constraints only; it does not install or run the skill. User-authored manifests and teaching traces remain separate, and teaching traces remain non-executable.
 
 See the [project structure](./docs/architecture/project-structure.md) for the module layout and planned adapter boundaries, and the [Phase 0 specifications](./docs/phase-0/README.md) for the initial platform and safety scope.

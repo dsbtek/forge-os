@@ -1,7 +1,11 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use reqwest::Url;
-use std::{env, net::IpAddr, path::Path};
+use std::{
+    env,
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "forgeos", version, about = "Local-first desktop agent")]
@@ -24,6 +28,11 @@ pub enum Command {
     CheckModel,
     /// List planned automation capabilities
     Skills,
+    /// Validate a local Version 1 skill manifest without installing or executing it
+    ValidateSkill {
+        /// Path to a JSON skill manifest
+        path: PathBuf,
+    },
     /// Ask for confirmation, then launch one allow-listed application
     Launch {
         #[arg(value_enum)]

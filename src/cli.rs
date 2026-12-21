@@ -23,6 +23,15 @@ pub async fn run() -> Result<()> {
         Command::Skills => {
             println!("{}", serde_json::to_string_pretty(&catalog())?);
         }
+        Command::ValidateSkill { path } => {
+            let (id, version, step_count) = skills::validate_manifest_file(&path)?;
+            println!(
+                "Valid Version 1 skill manifest {}@{} ({} step(s)). Validation only; it was not installed or executed.",
+                id,
+                version,
+                step_count
+            );
+        }
         Command::Launch { application } => {
             if confirm_launch(application)? {
                 let pid = desktop::launch(application)?;

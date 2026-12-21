@@ -288,6 +288,7 @@
           "enum": [
             "window_title_matches",
             "url_origin_matches",
+            "url_exact_matches",
             "file_exists",
             "document_text_contains"
           ]

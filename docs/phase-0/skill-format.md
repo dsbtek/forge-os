@@ -91,6 +91,8 @@ The current teaching recorder saves a separate `reference_trace` draft, not a Ve
 
 Shell commands, arbitrary scripts, credential access, deletion, and automatic form submission are not valid Version 1 operations.
 
+For the first browser-navigation manifest supported by the runtime, `browser.navigate` must use `{"url_ref":"task.url"}` and include a `url_exact_matches` verification referencing the same task input. A manifest may be structurally valid but still contain operations the runtime cannot execute.
+
 ## Validation and execution rules
 
 - Reject unknown fields and unsupported operations; do not ignore them.
@@ -102,6 +104,48 @@ Shell commands, arbitrary scripts, credential access, deletion, and automatic fo
 - Missing prerequisites, ambiguous targets, mismatched applications, and failed verification stop execution.
 - A skill update that changes capabilities, preconditions, or verification is a behavior change and requires user review.
 - Treat user-authored and imported manifests as untrusted until parsed, validated, and reviewed.
+
+## Current validation command
+
+The CLI can validate a bounded, strict Version 1 JSON manifest without installing or executing it:
+
+```sh
+cargo run -- validate-skill ./my-skill.json
+```
+
+The current validator enforces the schema's structural limits, allow-listed Linux applications, declared capabilities, operation/application compatibility, and the task-provided URL reference for navigation skills. It rejects symlink manifest files and files larger than 64 KiB. It does not convert teaching traces or enable skill replay.
+
+The currently supported navigation shape is:
+
+```json
+{
+  "format_version": 1,
+  "id": "browser.open-url",
+  "version": "1.0.0",
+  "name": "Open a URL in Firefox",
+  "description": "Open a user-provided URL in Firefox.",
+  "platforms": ["linux"],
+  "applications": ["firefox"],
+  "preconditions": ["The user supplied the URL."],
+  "capabilities": ["browser.navigate", "ui.observe"],
+  "steps": [
+    {
+      "id": "open-url",
+      "operation": "browser.navigate",
+      "parameters": {"url_ref": "task.url"},
+      "max_retries": 0
+    }
+  ],
+  "verification": [
+    {
+      "id": "url-visible",
+      "condition": "url_exact_matches",
+      "parameters": {"url_ref": "task.url"}
+    }
+  ],
+  "limitations": ["Does not interact with the page."]
+}
+```
 
 ## Compatibility and provenance
 
