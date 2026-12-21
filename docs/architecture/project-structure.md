@@ -1,6 +1,6 @@
 # ForgeOS Project Structure
 
-The project is organized by responsibility so the model can propose work without owning desktop permissions or application execution. The CLI, configuration, local model client, planning validation, placeholder skill catalog, explicitly confirmed Linux application launcher, consent-gated read-only AT-SPI observation, and reviewed local teaching-trace drafts are implemented. UI interaction and executable skill authoring remain future work.
+The project is organized by responsibility so the model can propose work without owning desktop permissions or application execution. The CLI, configuration, local model client, planning validation, placeholder skill catalog, explicitly confirmed Linux application launcher, consent-gated read-only AT-SPI observation, reviewed local teaching-trace drafts, and a private registry for the narrowly supported Firefox navigation skill are implemented. UI interaction and executable skill authoring remain future work.
 
 ## Current Rust layout
 
@@ -16,8 +16,12 @@ src/
 │       └── accessibility.rs # Consent-gated AT-SPI observation and teaching capture
 ├── skills/
 │   ├── mod.rs
-│   ├── catalog.rs          # Declared operations; none execute yet
+│   ├── catalog.rs          # Declared operations and implementation status
+│   ├── manifest.rs         # Strict Version 1 manifest validation
+│   ├── registry.rs         # Private local immutable navigation-skill versions
 │   └── teaching.rs         # Reviewable, non-executable local trace drafts
+├── storage/
+│   └── mod.rs              # Private XDG data paths and file creation helpers
 ├── model/
 │   ├── mod.rs
 │   ├── client.rs           # Local OpenAI-compatible HTTP client
@@ -44,15 +48,13 @@ src/
 │       ├── firefox.rs      # Firefox-specific operations
 │       └── writer.rs       # LibreOffice Writer-specific operations
 ├── skills/
-│   ├── manifest.rs         # Versioned JSON manifest types
 │   ├── validation.rs       # Schema and semantic validation
-│   └── registry.rs         # Local skill listing and versioning
+│   └── authoring.rs        # Future reviewed conversion from teaching drafts
 ├── policy/
 │   ├── capabilities.rs     # Capability declarations and grants
 │   └── approvals.rs        # Per-task confirmation decisions
 ├── storage/
-│   ├── mod.rs
-│   └── sqlite.rs           # Local metadata and user-controlled task history
+│   └── sqlite.rs           # Future local metadata and user-controlled task history
 └── verification/
     ├── mod.rs
     └── checks.rs           # Observable task-specific success checks

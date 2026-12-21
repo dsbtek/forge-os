@@ -33,10 +33,26 @@ pub enum Command {
         /// Path to a JSON skill manifest
         path: PathBuf,
     },
+    /// Install a supported navigation skill as an immutable local version
+    InstallSkill {
+        /// Path to a JSON skill manifest
+        path: PathBuf,
+    },
+    /// List installed, runnable local skill versions
+    ListInstalledSkills,
     /// Run a validated single-step Firefox navigation skill
     RunSkill {
         /// Path to a JSON skill manifest
         path: PathBuf,
+        /// User-provided HTTP(S) URL for the skill
+        url: String,
+    },
+    /// Run one installed navigation skill by its exact ID and version
+    RunInstalledSkill {
+        /// Installed skill ID
+        id: String,
+        /// Installed semantic version
+        version: String,
         /// User-provided HTTP(S) URL for the skill
         url: String,
     },

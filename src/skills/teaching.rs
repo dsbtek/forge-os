@@ -1,15 +1,18 @@
 use std::{
-    env, fs,
-    fs::{DirBuilder, File, OpenOptions},
+    fs,
+    fs::File,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
-use crate::desktop::{LaunchTarget, SemanticEvent, MAX_SEMANTIC_EVENTS};
+use crate::{
+    desktop::{LaunchTarget, SemanticEvent, MAX_SEMANTIC_EVENTS},
+    storage::{create_private_file, data_home_directory, ensure_private_directory},
+};
 
 const DRAFT_FORMAT_VERSION: u32 = 1;
 const MAX_DRAFT_NAME_CHARS: usize = 120;
@@ -80,7 +83,7 @@ pub fn new_teaching_draft(
 
 pub fn save_teaching_draft(draft: &TeachingDraft) -> Result<PathBuf> {
     let directory = teaching_drafts_directory()?;
-    ensure_private_directory(&directory)?;
+    ensure_private_directory(&directory, "teaching-draft")?;
     let content = serde_json::to_vec_pretty(draft).context("Could not serialize teaching draft")?;
 
     for suffix in 0..MAX_CREATE_ATTEMPTS {
@@ -119,58 +122,9 @@ pub fn save_teaching_draft(draft: &TeachingDraft) -> Result<PathBuf> {
 }
 
 fn teaching_drafts_directory() -> Result<PathBuf> {
-    let data_home = match env::var_os("XDG_DATA_HOME") {
-        Some(path) => PathBuf::from(path),
-        None => PathBuf::from(
-            env::var_os("HOME").context("Neither XDG_DATA_HOME nor HOME is set")?,
-        )
-        .join(".local")
-        .join("share"),
-    };
-    if !data_home.is_absolute() {
-        bail!("XDG_DATA_HOME must be an absolute path");
-    }
-    Ok(data_home.join("forgeos").join("teaching-drafts"))
-}
-
-fn ensure_private_directory(path: &Path) -> Result<()> {
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error).context("Could not create private teaching-draft directory"),
-    }
-
-    let metadata =
-        fs::symlink_metadata(path).context("Could not inspect teaching-draft directory")?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!("Teaching-draft path must be a real directory, not a symlink or file");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            bail!("Teaching-draft directory has permissions broader than 0700");
-        }
-    }
-    Ok(())
-}
-
-fn create_private_file(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
+    Ok(data_home_directory()?
+        .join("forgeos")
+        .join("teaching-drafts"))
 }
 
 #[cfg(test)]

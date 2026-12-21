@@ -366,7 +366,10 @@ Copy `.env.example` to `.env` for local model configuration. Keep `.env` private
 ```sh
 cargo run -- check-model
 cargo run -- validate-skill ./my-skill.json
+cargo run -- install-skill ./my-skill.json
+cargo run -- list-installed-skills
 cargo run -- run-skill ./my-skill.json "https://example.com"
+cargo run -- run-installed-skill browser.open-url 1.0.0 "https://example.com"
 cargo run -- launch firefox
 cargo run -- launch writer
 cargo run -- navigate "https://example.com"
@@ -386,5 +389,7 @@ Teaching also requires explicit consent. It records only target-app focus, state
 `validate-skill` checks a Version 1 manifest's structure and safety constraints only; it does not install or run the skill. User-authored manifests and teaching traces remain separate, and teaching traces remain non-executable.
 
 `run-skill` accepts only a manifest containing exactly one `browser.navigate` step with the `task.url` input reference and exact URL verification. It displays the validated skill ID, declared preconditions, and action for confirmation; the user must confirm the preconditions are met. Address-bar verification requires separate consent. Other operations are rejected for execution.
+
+`install-skill` saves only this supported navigation workflow in the private local skill registry; the installer refuses to overwrite an existing `ID@version`, so an update requires a new version. `list-installed-skills` revalidates and lists installed entries. `run-installed-skill` selects an exact ID and version and retains the same per-run action confirmation and separate verification consent. Natural-language skill matching and other operation types are not implemented yet.
 
 See the [project structure](./docs/architecture/project-structure.md) for the module layout and planned adapter boundaries, and the [Phase 0 specifications](./docs/phase-0/README.md) for the initial platform and safety scope.

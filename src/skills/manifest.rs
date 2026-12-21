@@ -146,7 +146,20 @@ pub fn validate_navigation_skill_file(path: &Path) -> Result<(String, String, Ve
     Ok((manifest.id, manifest.version, manifest.preconditions))
 }
 
+pub(super) fn load_navigation_skill_file(path: &Path) -> Result<(String, String, Vec<u8>)> {
+    let contents = read_manifest_bytes(path)?;
+    let manifest = parse_manifest(&contents)
+        .with_context(|| format!("Invalid skill manifest {}", path.display()))?;
+    validate_navigation_skill(&manifest)?;
+    Ok((manifest.id, manifest.version, contents))
+}
+
 fn read_manifest_file(path: &Path) -> Result<SkillManifest> {
+    let contents = read_manifest_bytes(path)?;
+    parse_manifest(&contents).with_context(|| format!("Invalid skill manifest {}", path.display()))
+}
+
+fn read_manifest_bytes(path: &Path) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("Could not inspect {}", path.display()))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -158,7 +171,10 @@ fn read_manifest_file(path: &Path) -> Result<SkillManifest> {
 
     let contents = fs::read(path)
         .with_context(|| format!("Could not read skill manifest {}", path.display()))?;
-    parse_manifest(&contents).with_context(|| format!("Invalid skill manifest {}", path.display()))
+    if contents.len() > MAX_MANIFEST_BYTES {
+        bail!("Skill manifest must be at most {MAX_MANIFEST_BYTES} bytes");
+    }
+    Ok(contents)
 }
 
 fn parse_manifest(contents: &[u8]) -> Result<SkillManifest> {

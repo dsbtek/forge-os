@@ -13,13 +13,13 @@ pub fn catalog() -> Vec<SkillInfo> {
     vec![
         SkillInfo {
             operation: Operation::AppLaunch,
-            description: "Propose launching an allow-listed desktop application",
-            implemented: false,
+            description: "Launch an allow-listed desktop application after confirmation",
+            implemented: true,
         },
         SkillInfo {
             operation: Operation::UiObserve,
-            description: "Propose observing the task-approved foreground application",
-            implemented: false,
+            description: "Observe a bounded accessibility tree after consent",
+            implemented: true,
         },
         SkillInfo {
             operation: Operation::UiActivate,
@@ -33,8 +33,8 @@ pub fn catalog() -> Vec<SkillInfo> {
         },
         SkillInfo {
             operation: Operation::BrowserNavigate,
-            description: "Propose navigating Firefox to an approved URL",
-            implemented: false,
+            description: "Navigate Firefox to a user-provided URL after confirmation",
+            implemented: true,
         },
         SkillInfo {
             operation: Operation::DocumentCreate,

@@ -5,6 +5,7 @@ mod model;
 mod planning;
 mod policy;
 mod skills;
+mod storage;
 
 use anyhow::Result;
 

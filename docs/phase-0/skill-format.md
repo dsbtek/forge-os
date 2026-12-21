@@ -121,6 +121,16 @@ cargo run -- run-skill ./my-skill.json "https://example.com"
 
 Each run requires confirmation after showing the action and declared preconditions; the user must confirm those preconditions are met. Address-bar observation is a separate consent step. This command does not install the file, match natural-language tasks, or execute any other operation.
 
+Install the supported navigation manifest locally, list installed versions, and run a specific immutable version:
+
+```sh
+cargo run -- install-skill ./my-skill.json
+cargo run -- list-installed-skills
+cargo run -- run-installed-skill browser.open-url 1.0.0 "https://example.com"
+```
+
+The registry is stored under `$XDG_DATA_HOME/forgeos/skills` (or `$HOME/.local/share/forgeos/skills` when `XDG_DATA_HOME` is unset), with a private directory and files. Installing an existing ID/version fails instead of replacing it. The list operation revalidates every JSON manifest in the registry; invalid entries are reported as errors. Installation and exact-version lookup do not perform natural-language matching.
+
 The current validator enforces the schema's structural limits, allow-listed Linux applications, declared capabilities, operation/application compatibility, and the task-provided URL reference for navigation skills. It rejects symlink manifest files and files larger than 64 KiB. It does not convert teaching traces. The separate `run-skill` command supports only the single-step Firefox navigation shape below; it does not execute other Version 1 operations.
 
 The currently supported navigation shape is:

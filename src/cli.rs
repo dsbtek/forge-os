@@ -1,7 +1,10 @@
 use anyhow::Result;
 use clap::Parser;
 use serde::Serialize;
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    path::Path,
+};
 
 use crate::{
     config::{Cli, Command, Settings},
@@ -32,14 +35,25 @@ pub async fn run() -> Result<()> {
                 step_count
             );
         }
+        Command::InstallSkill { path } => {
+            let skill = skills::install_navigation_skill(&path)?;
+            println!(
+                "Installed immutable navigation skill {}@{}.",
+                skill.id, skill.version
+            );
+        }
+        Command::ListInstalledSkills => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&skills::list_installed_skills()?)?
+            );
+        }
         Command::RunSkill { path, url } => {
-            let (id, version, preconditions) = skills::validate_navigation_skill_file(&path)?;
-            let url = desktop::normalize_navigation_url(&url)?;
-            if confirm_skill_navigation(&id, &version, &preconditions, &url)? {
-                execute_navigation(&url).await?;
-            } else {
-                println!("Skill run cancelled.");
-            }
+            run_navigation_skill(&path, &url, None).await?;
+        }
+        Command::RunInstalledSkill { id, version, url } => {
+            let path = skills::resolve_installed_skill(&id, &version)?;
+            run_navigation_skill(&path, &url, Some((&id, &version))).await?;
         }
         Command::Launch { application } => {
             if confirm_launch(application)? {
@@ -129,6 +143,26 @@ fn confirm_navigation(url: &str) -> Result<bool> {
     let mut response = String::new();
     io::stdin().read_line(&mut response)?;
     Ok(launch_confirmed(&response))
+}
+
+async fn run_navigation_skill(
+    path: &Path,
+    raw_url: &str,
+    expected_identity: Option<(&str, &str)>,
+) -> Result<()> {
+    let (id, version, preconditions) = skills::validate_navigation_skill_file(path)?;
+    if expected_identity.is_some_and(|(expected_id, expected_version)| {
+        id != expected_id || version != expected_version
+    }) {
+        anyhow::bail!("Installed skill identity changed while it was being prepared to run");
+    }
+    let url = desktop::normalize_navigation_url(raw_url)?;
+    if confirm_skill_navigation(&id, &version, &preconditions, &url)? {
+        execute_navigation(&url).await?;
+    } else {
+        println!("Skill run cancelled.");
+    }
+    Ok(())
 }
 
 fn confirm_skill_navigation(
