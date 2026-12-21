@@ -1,6 +1,6 @@
 # ForgeOS Project Structure
 
-The project is organized by responsibility so the model can propose work without owning desktop permissions or application execution. Only the CLI, configuration, local model client, planning validation, and placeholder skill catalog are implemented today. Desktop adapters and persistence remain future work.
+The project is organized by responsibility so the model can propose work without owning desktop permissions or application execution. The CLI, configuration, local model client, planning validation, placeholder skill catalog, and explicitly confirmed Linux application launcher are implemented. UI observation, interaction, and persistence remain future work.
 
 ## Current Rust layout
 
@@ -9,6 +9,9 @@ src/
 ├── main.rs                 # Process entry point and configuration bootstrap
 ├── cli.rs                  # CLI commands and output formatting
 ├── config.rs               # Environment and model-server settings
+├── desktop/
+│   ├── mod.rs              # Allow-listed launch targets and platform dispatch
+│   └── linux.rs            # Fixed Linux executable/argument mappings
 ├── model/
 │   ├── mod.rs
 │   ├── client.rs           # Local OpenAI-compatible HTTP client
@@ -32,9 +35,8 @@ Add these modules only when their corresponding phase is implemented:
 src/
 ├── desktop/
 │   ├── mod.rs              # Typed adapter interface; no model-provided commands
+│   ├── linux.rs            # Linux adapter composition and allow-listed launcher
 │   └── linux/
-│       ├── mod.rs          # Linux adapter composition
-│       ├── launch.rs       # Allow-listed desktop-entry launch
 │       ├── accessibility.rs # AT-SPI2 observation and control
 │       ├── firefox.rs      # Firefox-specific operations
 │       └── writer.rs       # LibreOffice Writer-specific operations
@@ -74,4 +76,5 @@ The model client has no dependency on desktop adapters. The policy layer authori
 - `LLAMA_BASE_URL` defaults to loopback; non-loopback HTTP is rejected.
 - `LLAMA_MODEL` defaults to the documented `general-assistant` virtual agent.
 - `API_KEY` is optional and sent only as a bearer token to the configured model server.
+- The launcher removes `API_KEY` from launched application environments.
 - Never print API keys, include them in errors, or serialize them in debug output.

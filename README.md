@@ -359,12 +359,14 @@ The first implementation milestone should be the local Rust execution and verifi
 
 ## Current CLI prototype
 
-The Rust CLI currently checks the configured model server, lists planned capabilities, and requests a structured task plan. Planning does not launch applications or perform desktop actions; those remain disabled until application adapters and runtime permission checks are implemented.
+The Rust CLI checks the configured model server, lists planned capabilities, requests a structured task plan, and can launch Firefox or LibreOffice Writer after an interactive confirmation. Model-generated plans still do not execute; UI observation, clicking, and typing remain disabled until their adapters and runtime permission checks are implemented.
 
 Copy `.env.example` to `.env` for local model configuration. Keep `.env` private; it is ignored by Git. Then run:
 
 ```sh
 cargo run -- check-model
+cargo run -- launch firefox
+cargo run -- launch writer
 cargo run -- plan "Open Firefox and navigate to the page I specify"
 ```
 

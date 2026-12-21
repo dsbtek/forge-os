@@ -1,9 +1,11 @@
 use anyhow::Result;
 use clap::Parser;
 use serde::Serialize;
+use std::io::{self, Write};
 
 use crate::{
     config::{Cli, Command, Settings},
+    desktop::{self, LaunchTarget},
     model::ModelClient,
     planning::Plan,
     policy::{missing_required_input, validate_plan_for_task},
@@ -20,6 +22,17 @@ pub async fn run() -> Result<()> {
         }
         Command::Skills => {
             println!("{}", serde_json::to_string_pretty(&catalog())?);
+        }
+        Command::Launch { application } => {
+            if confirm_launch(application)? {
+                let pid = desktop::launch(application)?;
+                println!(
+                    "Started {} launcher process (PID {pid}). Application readiness is not verified.",
+                    application.display_name()
+                );
+            } else {
+                println!("Launch cancelled.");
+            }
         }
         Command::Plan { task } => {
             if task.trim().is_empty() {
@@ -44,9 +57,38 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
+fn confirm_launch(application: LaunchTarget) -> Result<bool> {
+    eprint!("Launch {}? [y/N] ", application.display_name());
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(launch_confirmed(&response))
+}
+
+fn launch_confirmed(response: &str) -> bool {
+    matches!(
+        response.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    )
+}
+
 #[derive(Serialize)]
 struct PlanOutput {
     execution: &'static str,
     notice: &'static str,
     plan: Plan,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::launch_confirmed;
+
+    #[test]
+    fn launch_requires_explicit_yes() {
+        assert!(launch_confirmed("y\n"));
+        assert!(launch_confirmed("YES\n"));
+        assert!(!launch_confirmed(""));
+        assert!(!launch_confirmed("no\n"));
+    }
 }

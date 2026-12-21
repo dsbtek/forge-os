@@ -22,8 +22,13 @@ pub struct Cli {
 pub enum Command {
     /// Check whether the configured model server is reachable
     CheckModel,
-    /// List planning capabilities (desktop actions are not implemented)
+    /// List planned automation capabilities
     Skills,
+    /// Ask for confirmation, then launch one allow-listed application
+    Launch {
+        #[arg(value_enum)]
+        application: crate::desktop::LaunchTarget,
+    },
     /// Ask the model for a structured plan without executing actions
     Plan {
         /// The computer task to plan

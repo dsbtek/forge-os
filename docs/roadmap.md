@@ -43,6 +43,8 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Prefer application APIs, accessibility/UI automation interfaces, or other stable semantic controls over blind coordinate replay.
 - Add foreground-app checks, timeouts, cancellation, and safe handling for missing or unexpected UI state.
 
+**Implemented initial slice:** `cargo run -- launch firefox` and `cargo run -- launch writer` start fixed allow-listed executables after an interactive confirmation. This does not yet observe or control application UI.
+
 **Exit criteria**
 
 - A user can request an allowed application launch and see which application ForgeOS intends to open.
