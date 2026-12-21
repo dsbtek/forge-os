@@ -14,7 +14,7 @@ Unknown capabilities and unavailable controls are denied. A denial must be visib
 | `ui.observe` | Read accessible state from the active, task-approved application | Ask before each observation |
 | `ui.activate` | Activate a specific observed control | Ask per task; sensitive actions still require confirmation |
 | `ui.type_text` | Enter user-provided or reviewed text in a specific control | Ask per task; never read clipboard implicitly |
-| `browser.navigate` | Navigate Firefox to an explicitly supplied or reviewed URL | Ask per task |
+| `browser.navigate` | Open an explicitly supplied HTTP(S) URL in Firefox | Show the normalized URL and require confirmation for each navigation |
 | `document.create` | Create a new Writer document at a user-approved location | Ask per task |
 | `document.edit` | Edit a user-selected document | Ask per task |
 | `document.overwrite` | Replace existing document contents | Fresh confirmation for each operation |

@@ -84,6 +84,8 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Each task ends with verified success, partial completion, or a specific failure reason.
 - Destructive or externally consequential actions cannot be silently replayed from a demonstration.
 
+**Implemented initial slice:** `cargo run -- navigate <HTTP(S)-URL>` validates and normalizes a user-supplied URL, shows it for confirmation, then starts Firefox with a fixed `--new-window` argument. It performs no page interaction and reports that load and final destination are unverified. Model-generated plans and reference-only teaching traces remain non-executable; the Phase 4 exit criteria are not yet met.
+
 ## Phase 5 — Memory, refinement, and reliability
 
 **Build**

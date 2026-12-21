@@ -1,8 +1,8 @@
-#[cfg(not(target_os = "linux"))]
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 
 pub const MAX_SEMANTIC_EVENTS: usize = 50;
+const MAX_NAVIGATION_URL_LENGTH: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum LaunchTarget {
@@ -26,15 +26,42 @@ impl LaunchTarget {
     }
 }
 
+pub fn normalize_navigation_url(raw_url: &str) -> Result<String> {
+    if raw_url.len() > MAX_NAVIGATION_URL_LENGTH {
+        bail!("Navigation URL must be at most {MAX_NAVIGATION_URL_LENGTH} bytes");
+    }
+
+    let url = reqwest::Url::parse(raw_url)
+        .context("Navigation target must be an absolute HTTP(S) URL")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        bail!("Navigation target must be an HTTP(S) URL without embedded credentials");
+    }
+
+    let normalized = url.to_string();
+    if normalized.len() > MAX_NAVIGATION_URL_LENGTH {
+        bail!("Normalized navigation URL exceeds {MAX_NAVIGATION_URL_LENGTH} bytes");
+    }
+    Ok(normalized)
+}
+
 #[cfg(target_os = "linux")]
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::{launch, observe, record_teaching};
+pub use linux::{launch, navigate, observe, record_teaching};
 
 #[cfg(not(target_os = "linux"))]
 pub fn launch(_target: LaunchTarget) -> Result<u32> {
     bail!("Desktop application launching is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn navigate(_url: &str) -> Result<u32> {
+    bail!("Firefox navigation is currently supported only on Linux")
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -68,4 +95,26 @@ pub struct SemanticEvent {
     pub role: String,
     pub name: Option<String>,
     pub detail: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_navigation_url;
+
+    #[test]
+    fn normalizes_http_urls_and_rejects_non_web_or_credential_urls() {
+        assert_eq!(
+            normalize_navigation_url("HTTPS://Example.COM/path").unwrap(),
+            "https://example.com/path"
+        );
+        assert!(normalize_navigation_url("file:///etc/passwd").is_err());
+        assert!(normalize_navigation_url("https://user:secret@example.com").is_err());
+        assert!(normalize_navigation_url("https://").is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_navigation_urls() {
+        let url = format!("https://example.com/{}", "a".repeat(2048));
+        assert!(normalize_navigation_url(&url).is_err());
+    }
 }

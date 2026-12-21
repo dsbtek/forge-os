@@ -359,7 +359,7 @@ The first implementation milestone should be the local Rust execution and verifi
 
 ## Current CLI prototype
 
-The Rust CLI checks the configured model server, lists planned capabilities, requests a structured task plan, launches allow-listed applications after confirmation, and supports consent-gated observation and teaching traces. Model-generated plans still do not execute; clicking and typing remain disabled.
+The Rust CLI checks the configured model server, lists planned capabilities, requests a structured task plan, launches allow-listed applications after confirmation, supports consent-gated observation and teaching traces, and can open a user-supplied URL in Firefox after showing it for confirmation. Model-generated plans and teaching traces still do not execute; clicking and typing remain disabled.
 
 Copy `.env.example` to `.env` for local model configuration. Keep `.env` private; it is ignored by Git. Then run:
 
@@ -367,6 +367,7 @@ Copy `.env.example` to `.env` for local model configuration. Keep `.env` private
 cargo run -- check-model
 cargo run -- launch firefox
 cargo run -- launch writer
+cargo run -- navigate "https://example.com"
 cargo run -- observe firefox
 cargo run -- observe writer
 cargo run -- teach firefox
@@ -377,5 +378,7 @@ cargo run -- plan "Open Firefox and navigate to the page I specify"
 Observation asks for separate consent, then reads a bounded list of accessible names and roles from the selected application's active window. UI labels can contain private information; ForgeOS does not store or send the result. Observation is read-only and does not click, type, or capture screenshots.
 
 Teaching also requires explicit consent. It records only target-app focus, state, selection, and accessibility-tree events in the active window. Accessible names may contain private or typed text; each name is redacted by default during review. Use `pause`, `resume`, `stop`, or `cancel` in the terminal. Only a reviewed draft explicitly approved for saving is written under `$XDG_DATA_HOME/forgeos/teaching-drafts/` (or `~/.local/share/forgeos/teaching-drafts/`). These reference traces are marked non-executable and are not yet V1 skill manifests.
+
+`navigate` accepts only HTTP(S) URLs without embedded credentials and requires confirmation for each request. The URL is passed to Firefox as a process argument, so avoid including secrets in it. Firefox may follow redirects or initiate downloads according to its settings. ForgeOS does not fill or submit forms, and the command reports that page loading and the final destination are not verified.
 
 See the [project structure](./docs/architecture/project-structure.md) for the module layout and planned adapter boundaries, and the [Phase 0 specifications](./docs/phase-0/README.md) for the initial platform and safety scope.

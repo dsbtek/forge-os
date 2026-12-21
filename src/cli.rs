@@ -34,6 +34,17 @@ pub async fn run() -> Result<()> {
                 println!("Launch cancelled.");
             }
         }
+        Command::Navigate { url } => {
+            let url = desktop::normalize_navigation_url(&url)?;
+            if confirm_navigation(&url)? {
+                let pid = desktop::navigate(&url)?;
+                println!(
+                    "Spawned Firefox navigation process (PID {pid}) for {url}. Page load and final destination are not verified; no further actions were taken."
+                );
+            } else {
+                println!("Navigation cancelled.");
+            }
+        }
         Command::Observe { application } => {
             if confirm_observation(application)? {
                 let observation = desktop::observe(application).await?;
@@ -92,6 +103,17 @@ fn launch_confirmed(response: &str) -> bool {
         response.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     )
+}
+
+fn confirm_navigation(url: &str) -> Result<bool> {
+    eprint!(
+        "Open {url} in a new Firefox window? This may contact a site, follow redirects, or initiate a download according to Firefox settings. ForgeOS will not enter data or submit forms. [y/N] "
+    );
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(launch_confirmed(&response))
 }
 
 fn confirm_observation(application: LaunchTarget) -> Result<bool> {

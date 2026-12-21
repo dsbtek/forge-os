@@ -11,6 +11,11 @@ struct LaunchSpec {
     args: &'static [&'static str],
 }
 
+struct NavigationSpec<'a> {
+    program: &'static str,
+    args: [&'a str; 2],
+}
+
 fn launch_spec(target: LaunchTarget) -> LaunchSpec {
     match target {
         LaunchTarget::Firefox => LaunchSpec {
@@ -21,6 +26,13 @@ fn launch_spec(target: LaunchTarget) -> LaunchSpec {
             program: "libreoffice",
             args: &["--writer"],
         },
+    }
+}
+
+fn navigation_spec(url: &str) -> NavigationSpec<'_> {
+    NavigationSpec {
+        program: "firefox",
+        args: ["--new-window", url],
     }
 }
 
@@ -36,6 +48,16 @@ pub fn launch(target: LaunchTarget) -> Result<u32> {
                 target.display_name()
             )
         })?;
+    Ok(child.id())
+}
+
+pub fn navigate(url: &str) -> Result<u32> {
+    let spec = navigation_spec(url);
+    let child = Command::new(spec.program)
+        .args(spec.args)
+        .env_remove("API_KEY")
+        .spawn()
+        .context("Could not start Firefox. Confirm it is installed and available on PATH")?;
     Ok(child.id())
 }
 
@@ -55,5 +77,12 @@ mod tests {
         let spec = launch_spec(LaunchTarget::Writer);
         assert_eq!(spec.program, "libreoffice");
         assert_eq!(spec.args, &["--writer"]);
+    }
+
+    #[test]
+    fn firefox_navigation_uses_fixed_program_and_new_window_argument() {
+        let spec = navigation_spec("https://example.com");
+        assert_eq!(spec.program, "firefox");
+        assert_eq!(spec.args, ["--new-window", "https://example.com"]);
     }
 }

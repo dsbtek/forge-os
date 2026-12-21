@@ -29,6 +29,11 @@ pub enum Command {
         #[arg(value_enum)]
         application: crate::desktop::LaunchTarget,
     },
+    /// Ask for confirmation, then open a user-provided HTTP(S) URL in Firefox
+    Navigate {
+        /// HTTP(S) URL to open
+        url: String,
+    },
     /// Ask for consent, then observe a bounded accessibility tree for an app's active window
     Observe {
         #[arg(value_enum)]
