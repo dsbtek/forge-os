@@ -39,7 +39,23 @@ pub async fn run() -> Result<()> {
         Command::InstallSkill { path } => {
             let skill = skills::install_navigation_skill(&path)?;
             println!(
-                "Installed immutable navigation skill {}@{}.",
+                "Installed immutable navigation skill {}@{} ({}).",
+                skill.id,
+                skill.version,
+                if skill.active { "active" } else { "inactive" }
+            );
+        }
+        Command::ActivateSkill { id, version } => {
+            let skill = skills::activate_skill_version(&id, &version)?;
+            println!(
+                "Activated navigation skill {}@{} for task matching.",
+                skill.id, skill.version
+            );
+        }
+        Command::RollbackSkill { id } => {
+            let skill = skills::rollback_skill_version(&id)?;
+            println!(
+                "Rolled back navigation skill {} to version {}.",
                 skill.id, skill.version
             );
         }
@@ -72,25 +88,25 @@ pub async fn run() -> Result<()> {
                     if enabled { "enabled" } else { "disabled" }
                 );
                 println!("At most 100 entries are retained.");
-                println!("Only skill ID, version, timestamp, and outcome are stored.");
+                println!("Only run source, optional skill ID/version, timestamp, and outcome are stored.");
             }
             HistoryCommand::List => {
                 println!("{}", serde_json::to_string_pretty(&history::entries()?)?);
             }
             HistoryCommand::Enable => {
                 history::set_enabled(true)?;
-                println!("Skill-run history enabled. Only skill ID, version, timestamp, and outcome are stored; task text, URLs, and UI content are excluded. At most 100 entries are kept.");
+                println!("Navigation history enabled. Only run source, optional skill ID/version, timestamp, and outcome are stored; task text, URLs, and UI content are excluded. At most 100 entries are kept.");
             }
             HistoryCommand::Disable => {
                 history::set_enabled(false)?;
                 println!(
-                    "Skill-run history disabled. Existing entries are retained until cleared."
+                    "Navigation history disabled. Existing entries are retained until cleared."
                 );
             }
             HistoryCommand::Clear => {
                 if confirm_history_clear()? {
                     let removed = history::clear()?;
-                    println!("Deleted {removed} skill-run history record(s).");
+                    println!("Deleted {removed} navigation-history record(s).");
                 } else {
                     println!("History clear cancelled.");
                 }
@@ -110,8 +126,14 @@ pub async fn run() -> Result<()> {
         Command::Navigate { url } => {
             let url = desktop::normalize_navigation_url(&url)?;
             if confirm_navigation(&url)? {
-                execute_navigation(&url).await?;
+                record_execution_result(
+                    execute_navigation(&url).await,
+                    history::record_direct_navigation,
+                    "Navigation completed, but local history could not be updated",
+                    "Could not record the failed navigation in local history",
+                )?;
             } else {
+                history::record_direct_navigation(SkillRunOutcome::Cancelled)?;
                 println!("Navigation cancelled.");
             }
         }
@@ -198,28 +220,35 @@ async fn run_navigation_skill(
     }
     let url = desktop::normalize_navigation_url(raw_url)?;
     if confirm_skill_navigation(&id, &version, &preconditions, &url)? {
-        match execute_navigation(&url).await {
-            Ok(outcome) => {
-                history::record_skill_run(&id, &version, outcome).context(
-                    "Skill navigation completed, but local history could not be updated",
-                )?;
-            }
-            Err(run_error) => {
-                if let Err(history_error) =
-                    history::record_skill_run(&id, &version, SkillRunOutcome::Failed)
-                {
-                    return Err(run_error).context(format!(
-                        "Could not record the failed skill run in local history: {history_error:#}"
-                    ));
-                }
-                return Err(run_error);
-            }
-        }
+        record_execution_result(
+            execute_navigation(&url).await,
+            |outcome| history::record_skill_run(&id, &version, outcome),
+            "Skill navigation completed, but local history could not be updated",
+            "Could not record the failed skill run in local history",
+        )?;
     } else {
         history::record_skill_run(&id, &version, SkillRunOutcome::Cancelled)?;
         println!("Skill run cancelled.");
     }
     Ok(())
+}
+
+fn record_execution_result(
+    execution: Result<SkillRunOutcome>,
+    record: impl FnOnce(SkillRunOutcome) -> Result<()>,
+    success_history_context: &'static str,
+    failure_history_context: &'static str,
+) -> Result<()> {
+    match execution {
+        Ok(outcome) => record(outcome).context(success_history_context),
+        Err(run_error) => {
+            if let Err(history_error) = record(SkillRunOutcome::Failed) {
+                return Err(run_error)
+                    .context(format!("{failure_history_context}: {history_error:#}"));
+            }
+            Err(run_error)
+        }
+    }
 }
 
 fn confirm_skill_navigation(

@@ -38,6 +38,18 @@ pub enum Command {
         /// Path to a JSON skill manifest
         path: PathBuf,
     },
+    /// Activate an installed skill version for task matching
+    ActivateSkill {
+        /// Installed skill ID
+        id: String,
+        /// Installed semantic version
+        version: String,
+    },
+    /// Roll back an active skill to its previous version
+    RollbackSkill {
+        /// Installed skill ID
+        id: String,
+    },
     /// List installed, runnable local skill versions
     ListInstalledSkills,
     /// Run a validated single-step Firefox navigation skill

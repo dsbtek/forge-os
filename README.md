@@ -367,6 +367,8 @@ Copy `.env.example` to `.env` for local model configuration. Keep `.env` private
 cargo run -- check-model
 cargo run -- validate-skill ./my-skill.json
 cargo run -- install-skill ./my-skill.json
+cargo run -- activate-skill browser.open-url 1.0.0
+cargo run -- rollback-skill browser.open-url
 cargo run -- list-installed-skills
 cargo run -- run-skill ./my-skill.json "https://example.com"
 cargo run -- run-installed-skill browser.open-url 1.0.0 "https://example.com"
@@ -394,10 +396,12 @@ Teaching also requires explicit consent. It records only target-app focus, state
 
 `run-skill` accepts only a manifest containing exactly one `browser.navigate` step with the `task.url` input reference and exact URL verification. It displays the validated skill ID, declared preconditions, and action for confirmation; the user must confirm the preconditions are met. Address-bar verification requires separate consent. Other operations are rejected for execution.
 
-`install-skill` saves only this supported navigation workflow in the private local skill registry; the installer refuses to overwrite an existing `ID@version`, so an update requires a new version. `list-installed-skills` revalidates and lists installed entries. `run-installed-skill` selects an exact ID and version and retains the same per-run action confirmation and separate verification consent. Broader natural-language matching and other operation types are not implemented yet.
+`install-skill` saves only this supported navigation workflow in the private local skill registry; the installer refuses to overwrite an existing `ID@version`, so an update requires a new version. The first installed version is active by default; newer versions remain inactive until selected. `activate-skill` switches the active version for `run-task`, and `rollback-skill` swaps back to the previously active version. `list-installed-skills` revalidates and shows active state. `run-installed-skill` selects an exact ID and version and retains the same per-run action confirmation and separate verification consent. Broader natural-language matching and other operation types are not implemented yet.
 
-`run-task` currently matches only explicit Firefox/browser navigation wording, requires the URL as a separate argument, and refuses to choose if there are zero or multiple installed candidate versions. It does not use a model to select a skill. The selected action still requires per-run confirmation, with separate consent for address-bar verification.
+`run-task` currently matches only explicit Firefox/browser navigation wording, requires the URL as a separate argument, and uses the active version of the matching installed skill. If multiple active skills match, it refuses to choose. It does not use a model to select a skill. The selected action still requires per-run confirmation, with separate consent for address-bar verification.
 
-Skill-run history is disabled by default. Use `history enable` to opt in, `history list` to inspect entries, `history disable` to stop future recording, and `history clear` to delete entries after confirmation. It stores only skill ID/version, timestamp, and outcome; task text, URLs, and UI content are excluded. At most 100 entries are kept.
+Navigation history is disabled by default. Use `history enable` to opt in, `history list` to inspect entries, `history disable` to stop future recording, and `history clear` to delete entries after confirmation. It records direct Firefox navigation and saved-skill runs, storing only run source, optional skill ID/version, timestamp, and outcome; task text, URLs, and UI content are excluded. At most 100 entries are kept.
+
+The roadmap includes future optional spoken input/output and a read-only internet-search tool. Neither capability is implemented by the current CLI.
 
 See the [project structure](./docs/architecture/project-structure.md) for the module layout and planned adapter boundaries, and the [Phase 0 specifications](./docs/phase-0/README.md) for the initial platform and safety scope.

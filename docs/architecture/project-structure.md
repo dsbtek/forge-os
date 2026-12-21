@@ -18,11 +18,11 @@ src/
 │   ├── mod.rs
 │   ├── catalog.rs          # Declared operations and implementation status
 │   ├── manifest.rs         # Strict Version 1 manifest validation
-│   ├── registry.rs         # Private local immutable navigation-skill versions
+│   ├── registry.rs         # Private immutable skill versions, activation, and rollback
 │   └── teaching.rs         # Reviewable, non-executable local trace drafts
 ├── storage/
 │   └── mod.rs              # Private XDG data paths and file creation helpers
-├── history.rs              # Opt-in, bounded metadata-only skill-run history
+├── history.rs              # Opt-in, bounded metadata-only navigation history
 ├── model/
 │   ├── mod.rs
 │   ├── client.rs           # Local OpenAI-compatible HTTP client

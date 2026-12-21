@@ -28,6 +28,7 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Add a local model gateway using the OpenAI-compatible `llama.cpp` API described in the model integration guide.
 - Add local configuration, structured logs with sensitive content excluded, and a user-visible execution trace.
 - Define interfaces for application discovery, launch, observation, action, and verification.
+- Keep typed and future spoken conversation input/output separate from action authorization and execution.
 
 **Exit criteria**
 
@@ -77,6 +78,8 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Execute steps against observed application state, with bounded retries and recovery paths.
 - Add task-specific verification, such as checking a visible state change, a saved record, or an expected file.
 - Stop and ask when the interface differs materially from the learned workflow.
+- Add an explicit read-only internet-search tool for tasks needing current public information. Show the query and sources, treat results as untrusted evidence, and require separate authorization for any desktop action based on them.
+- Do not send private task context, desktop observations, or credentials to a search provider; do not submit forms or initiate downloads as part of search.
 
 **Exit criteria**
 
@@ -101,7 +104,7 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Evaluations detect regressions in both completion and safety behavior.
 - The agent does not confuse inferred outcomes with independently verified results.
 
-**Implemented initial slice:** Opt-in skill-run history is disabled by default and stores only skill ID/version, timestamp, and outcome. It excludes task text, URLs, and observed UI content; retains at most 100 entries; and provides CLI status, list, disable, and user-confirmed clear operations. Semantic memory, task-level history beyond skill runs, retention-by-age settings, and version rollback remain future work.
+**Implemented initial slices:** Opt-in navigation history is disabled by default and records both direct Firefox navigation and saved-skill runs. It stores only the run source, optional skill ID/version, timestamp, and outcome; excludes task text, URLs, and observed UI content; retains at most 100 entries; and provides CLI status, list, enable/disable, and user-confirmed clear operations. The local skill registry keeps installed versions immutable and supports explicit activation and rollback between versions. Semantic memory, history for other task types, retention-by-age settings, and automated skill correction remain future work.
 
 ## Phase 6 — Broaden platform and application coverage
 
@@ -111,11 +114,13 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Expand operating-system and application coverage based on user demand and test availability.
 - Test accessibility, localization, scaling, latency, and application-version differences.
 - Publish compatibility metadata and clearly communicate unsupported workflows.
+- Add optional spoken task input and spoken responses, with explicit microphone permission, a visible listening state, user-controlled stop, and no raw-audio retention by default.
 
 **Exit criteria**
 
 - Each supported platform/application combination has its own execution and verification coverage.
 - A skill is offered only where its declared requirements and permissions are satisfied.
+- Voice input/output can be enabled or disabled independently of desktop action permissions.
 
 ## Phase 7 — Optional shared learning and distribution
 

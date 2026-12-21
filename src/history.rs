@@ -27,12 +27,22 @@ pub enum SkillRunOutcome {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistorySource {
+    SkillRun,
+    DirectNavigation,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryEntry {
     pub timestamp_unix_seconds: u64,
-    pub skill_id: String,
-    pub skill_version: String,
+    pub source: HistorySource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_version: Option<String>,
     pub outcome: SkillRunOutcome,
 }
 
@@ -101,7 +111,30 @@ pub fn record_skill_run(
     outcome: SkillRunOutcome,
 ) -> Result<()> {
     let path = history_path()?;
-    record_skill_run_at(&path, skill_id, skill_version, outcome)
+    record_entry_at(
+        &path,
+        HistoryEntry {
+            timestamp_unix_seconds: current_timestamp()?,
+            source: HistorySource::SkillRun,
+            skill_id: Some(skill_id.to_owned()),
+            skill_version: Some(skill_version.to_owned()),
+            outcome,
+        },
+    )
+}
+
+pub fn record_direct_navigation(outcome: SkillRunOutcome) -> Result<()> {
+    let path = history_path()?;
+    record_entry_at(
+        &path,
+        HistoryEntry {
+            timestamp_unix_seconds: current_timestamp()?,
+            source: HistorySource::DirectNavigation,
+            skill_id: None,
+            skill_version: None,
+            outcome,
+        },
+    )
 }
 
 fn record_skill_run_at(
@@ -110,26 +143,37 @@ fn record_skill_run_at(
     skill_version: &str,
     outcome: SkillRunOutcome,
 ) -> Result<()> {
+    let timestamp_unix_seconds = current_timestamp()?;
+    record_entry_at(
+        path,
+        HistoryEntry {
+            timestamp_unix_seconds,
+            source: HistorySource::SkillRun,
+            skill_id: Some(skill_id.to_owned()),
+            skill_version: Some(skill_version.to_owned()),
+            outcome,
+        },
+    )
+}
+
+fn record_entry_at(path: &Path, entry: HistoryEntry) -> Result<()> {
     let mut store = load_store(path)?;
     if !store.enabled {
         return Ok(());
     }
-
-    let timestamp_unix_seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("System clock is before the Unix epoch")?
-        .as_secs();
-    store.entries.push(HistoryEntry {
-        timestamp_unix_seconds,
-        skill_id: skill_id.to_owned(),
-        skill_version: skill_version.to_owned(),
-        outcome,
-    });
+    store.entries.push(entry);
     if store.entries.len() > MAX_HISTORY_ENTRIES {
         let excess = store.entries.len() - MAX_HISTORY_ENTRIES;
         store.entries.drain(..excess);
     }
     save_store(path, &store)
+}
+
+fn current_timestamp() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("System clock is before the Unix epoch")?
+        .as_secs())
 }
 
 fn history_path() -> Result<PathBuf> {
@@ -178,6 +222,14 @@ fn load_store(path: &Path) -> Result<HistoryStore> {
     }
     if store.entries.len() > MAX_HISTORY_ENTRIES {
         bail!("History file exceeds the {MAX_HISTORY_ENTRIES}-entry limit");
+    }
+    if store.entries.iter().any(|entry| match entry.source {
+        HistorySource::SkillRun => entry.skill_id.is_none() || entry.skill_version.is_none(),
+        HistorySource::DirectNavigation => {
+            entry.skill_id.is_some() || entry.skill_version.is_some()
+        }
+    }) {
+        bail!("History entries contain fields inconsistent with their source");
     }
     Ok(store)
 }
@@ -246,8 +298,8 @@ mod tests {
     };
 
     use super::{
-        clear_at, entries_at, record_skill_run_at, set_enabled_at, status_at, HistoryEntry,
-        SkillRunOutcome, MAX_HISTORY_ENTRIES,
+        clear_at, entries_at, record_entry_at, record_skill_run_at, set_enabled_at, status_at,
+        HistoryEntry, HistorySource, SkillRunOutcome, MAX_HISTORY_ENTRIES,
     };
 
     fn test_history_path() -> PathBuf {
@@ -296,6 +348,29 @@ mod tests {
     }
 
     #[test]
+    fn direct_navigation_history_contains_no_url_or_skill_fields() {
+        let path = test_history_path();
+        set_enabled_at(&path, true).unwrap();
+        record_entry_at(
+            &path,
+            HistoryEntry {
+                timestamp_unix_seconds: 1,
+                source: HistorySource::DirectNavigation,
+                skill_id: None,
+                skill_version: None,
+                outcome: SkillRunOutcome::UrlVerified,
+            },
+        )
+        .unwrap();
+
+        let entries = entries_at(&path).unwrap();
+        assert_eq!(entries[0].source, HistorySource::DirectNavigation);
+        assert_eq!(entries[0].skill_id, None);
+        assert_eq!(entries[0].skill_version, None);
+        fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn history_retains_only_the_most_recent_bounded_entries() {
         let path = test_history_path();
         set_enabled_at(&path, true).unwrap();
@@ -311,10 +386,10 @@ mod tests {
 
         let entries = entries_at(&path).unwrap();
         assert_eq!(entries.len(), MAX_HISTORY_ENTRIES);
-        assert_eq!(entries[0].skill_version, "1.0.3");
+        assert_eq!(entries[0].skill_version.as_deref(), Some("1.0.3"));
         assert_eq!(
-            entries.last().unwrap().skill_version,
-            format!("1.0.{}", MAX_HISTORY_ENTRIES + 2)
+            entries.last().unwrap().skill_version.as_deref(),
+            Some(format!("1.0.{}", MAX_HISTORY_ENTRIES + 2).as_str())
         );
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
     }
@@ -323,6 +398,7 @@ mod tests {
     fn history_entry_schema_does_not_accept_task_or_url_fields() {
         let entry = serde_json::from_value::<HistoryEntry>(serde_json::json!({
             "timestamp_unix_seconds": 1,
+            "source": "skill_run",
             "skill_id": "browser.open-url",
             "skill_version": "1.0.0",
             "outcome": "url_verified",
