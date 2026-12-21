@@ -5,7 +5,7 @@ use std::io::{self, Write};
 
 use crate::{
     config::{Cli, Command, Settings},
-    desktop::{self, LaunchTarget, Observation},
+    desktop::{self, LaunchTarget},
     model::ModelClient,
     planning::Plan,
     policy::{missing_required_input, validate_plan_for_task},
