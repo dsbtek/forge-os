@@ -72,5 +72,6 @@ The model client has no dependency on desktop adapters. The policy layer authori
 - Local developer settings belong in `.env`, which is ignored by Git.
 - `.env.example` documents supported variable names without credentials.
 - `LLAMA_BASE_URL` defaults to loopback; non-loopback HTTP is rejected.
+- `LLAMA_MODEL` defaults to the documented `general-assistant` virtual agent.
 - `API_KEY` is optional and sent only as a bearer token to the configured model server.
 - Never print API keys, include them in errors, or serialize them in debug output.

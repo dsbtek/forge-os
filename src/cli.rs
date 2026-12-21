@@ -5,8 +5,8 @@ use serde::Serialize;
 use crate::{
     config::{Cli, Command, Settings},
     model::ModelClient,
-    planning::{Plan, PlanRequest},
-    policy::validate_plan,
+    planning::Plan,
+    policy::{missing_required_input, validate_plan_for_task},
     skills::catalog,
 };
 
@@ -25,10 +25,15 @@ pub async fn run() -> Result<()> {
             if task.trim().is_empty() {
                 anyhow::bail!("Task must not be empty");
             }
-            let model = ModelClient::new(Settings::from_values(&cli.llama_url, &cli.model)?)?;
-            let proposal = model.plan(&task).await?;
-            validate_plan(&proposal)?;
-            let plan = Plan::from(proposal);
+            let plan = if let Some(question) = missing_required_input(&task) {
+                Plan::needs_clarification(question)
+            } else {
+                let model =
+                    ModelClient::new(Settings::from_values(&cli.llama_url, &cli.model)?)?;
+                let proposal = model.plan(&task).await?;
+                validate_plan_for_task(&task, &proposal)?;
+                Plan::from(proposal)
+            };
             println!("{}", serde_json::to_string_pretty(&PlanOutput {
                 execution: "not_executed",
                 notice: "Planning only. ForgeOS did not interact with desktop applications.",

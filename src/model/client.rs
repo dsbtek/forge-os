@@ -63,7 +63,11 @@ impl ModelClient {
             .await
             .context("Could not reach the configured model server")?;
         if !response.status().is_success() {
-            anyhow::bail!("Model server returned HTTP {}", response.status());
+            anyhow::bail!(
+                "Model server returned HTTP {} for configured model '{}'",
+                response.status(),
+                self.model
+            );
         }
 
         let completion: ChatCompletionResponse = response

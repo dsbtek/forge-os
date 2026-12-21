@@ -1,3 +1,3 @@
 mod catalog;
 
-pub use catalog::{catalog, SkillInfo};
+pub use catalog::catalog;

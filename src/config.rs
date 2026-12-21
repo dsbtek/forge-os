@@ -11,7 +11,7 @@ pub struct Cli {
     pub llama_url: String,
 
     /// Model identifier served by the local model server
-    #[arg(long, env = "LLAMA_MODEL", default_value = "local-model")]
+    #[arg(long, env = "LLAMA_MODEL", default_value = "general-assistant")]
     pub model: String,
 
     #[command(subcommand)]
