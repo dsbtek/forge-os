@@ -1,0 +1,128 @@
+use anyhow::{Context, Result};
+use clap::Parser;
+use reqwest::Url;
+use std::{env, net::IpAddr, path::Path};
+
+#[derive(Parser, Debug)]
+#[command(name = "forgeos", version, about = "Local-first desktop agent")]
+pub struct Cli {
+    /// Base URL for the local OpenAI-compatible model server
+    #[arg(long, env = "LLAMA_BASE_URL", default_value = "http://127.0.0.1:8080")]
+    pub llama_url: String,
+
+    /// Model identifier served by the local model server
+    #[arg(long, env = "LLAMA_MODEL", default_value = "local-model")]
+    pub model: String,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum Command {
+    /// Check whether the configured model server is reachable
+    CheckModel,
+    /// List planning capabilities (desktop actions are not implemented)
+    Skills,
+    /// Ask the model for a structured plan without executing actions
+    Plan {
+        /// The computer task to plan
+        task: String,
+    },
+}
+
+pub struct Settings {
+    pub base_url: Url,
+    pub model: String,
+    pub api_key: Option<String>,
+}
+
+impl Settings {
+    pub fn from_values(llama_url: &str, model: &str) -> Result<Self> {
+        let base_url = validate_base_url(llama_url)?;
+        let api_key = match env::var("API_KEY") {
+            Ok(value) if value.trim().is_empty() => {
+                anyhow::bail!("API_KEY is set but empty; unset it or provide a value")
+            }
+            Ok(value) => Some(value),
+            Err(env::VarError::NotPresent) => None,
+            Err(error) => return Err(error).context("API_KEY is not valid Unicode"),
+        };
+
+        if model.trim().is_empty() {
+            anyhow::bail!("LLAMA_MODEL must not be empty");
+        }
+
+        Ok(Self {
+            base_url,
+            model: model.to_owned(),
+            api_key,
+        })
+    }
+}
+
+fn validate_base_url(raw_url: &str) -> Result<Url> {
+    let mut url = Url::parse(raw_url)
+        .context("LLAMA_BASE_URL must be an absolute HTTP or HTTPS URL")?;
+
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        anyhow::bail!(
+            "LLAMA_BASE_URL must be an HTTP(S) URL without embedded credentials, query, or fragment"
+        );
+    }
+
+    let host = url.host_str().unwrap_or_default();
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || matches!(host.parse::<IpAddr>(), Ok(address) if address.is_loopback());
+    if url.scheme() == "http" && !is_loopback {
+        anyhow::bail!("Use HTTPS for a non-loopback LLAMA_BASE_URL");
+    }
+
+    let path = url.path().trim_end_matches('/').to_owned();
+    if !path.is_empty() {
+        url.set_path(&path);
+    }
+    Ok(url)
+}
+
+pub fn load_dotenv() -> Result<()> {
+    if Path::new(".env").exists() {
+        dotenvy::from_path(".env").context("Could not load .env")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_http_loopback_model_server() {
+        assert!(validate_base_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_base_url("http://localhost:8080").is_ok());
+    }
+
+    #[test]
+    fn requires_https_for_non_loopback_model_server() {
+        assert!(validate_base_url("http://192.0.2.10:8080").is_err());
+        assert!(validate_base_url("https://models.example/v1").is_ok());
+    }
+
+    #[test]
+    fn rejects_urls_with_embedded_credentials_or_query() {
+        assert!(validate_base_url("http://user:secret@localhost:8080").is_err());
+        assert!(validate_base_url("http://localhost:8080?token=secret").is_err());
+    }
+
+    #[test]
+    fn preserves_base_path_for_gateway_endpoints() {
+        let url = validate_base_url("http://localhost:8080/model-gateway/").unwrap();
+        assert_eq!(url.path(), "/model-gateway");
+    }
+}

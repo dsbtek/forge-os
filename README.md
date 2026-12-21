@@ -356,3 +356,16 @@ ForgeOS should have two independent distribution paths:
 This means the product can improve collectively without requiring users to give up local control.
 
 The first implementation milestone should be the local Rust execution and verification pipeline, because everything else depends on the quality of the evidence it produces. Once that is trustworthy, cloud learning becomes a controlled extension of ForgeOS rather than a risky dependency.
+
+## Current CLI prototype
+
+The Rust CLI currently checks the configured model server, lists planned capabilities, and requests a structured task plan. Planning does not launch applications or perform desktop actions; those remain disabled until application adapters and runtime permission checks are implemented.
+
+Copy `.env.example` to `.env` for local model configuration. Keep `.env` private; it is ignored by Git. Then run:
+
+```sh
+cargo run -- check-model
+cargo run -- plan "Open Firefox and navigate to the page I specify"
+```
+
+See the [project structure](./docs/architecture/project-structure.md) for the module layout and planned adapter boundaries, and the [Phase 0 specifications](./docs/phase-0/README.md) for the initial platform and safety scope.
