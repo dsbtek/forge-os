@@ -1,0 +1,141 @@
+# ForgeOS Roadmap
+
+This roadmap turns the mission into a sequence of testable capabilities. Each phase should produce a useful, locally runnable increment. Cloud contribution and cross-machine learning are later extensions, not prerequisites for desktop automation.
+
+## Phase 0 — Define the safe operating boundary
+
+**Build**
+
+- Document supported operating systems, desktop environments, and initial target applications.
+- Define the permission model, user-visible teaching controls, sensitive-action policy, and data retention behavior.
+- Specify a versioned skill format for prerequisites, actions, permissions, recovery, and success checks.
+- Define threat cases for prompt injection, untrusted application content, and malformed or outdated skills.
+
+**Exit criteria**
+
+- A user can tell when teaching or execution is active and can stop it immediately.
+- Every proposed action maps to an approved capability; actions outside the grant are denied or require user confirmation.
+- Demonstration and task data have documented local storage, inspection, and deletion behavior.
+
+## Phase 1 — Local agent foundation
+
+**Build**
+
+- Create the Rust agent process and task lifecycle: accept, plan, authorize, execute, verify, and report.
+- Add a local model gateway using the OpenAI-compatible `llama.cpp` API described in the model integration guide.
+- Add local configuration, structured logs with sensitive content excluded, and a user-visible execution trace.
+- Define interfaces for application discovery, launch, observation, action, and verification.
+
+**Exit criteria**
+
+- The agent can receive a task, call a local model, return a structured plan, and report a clear result without cloud access.
+- Model output is treated as untrusted input and cannot directly bypass action policy.
+
+## Phase 2 — Launch and control one application
+
+**Build**
+
+- Select one supported operating system and a small set of target applications for the first prototype.
+- Implement a controlled application catalog with validated launch targets and explicit arguments.
+- Prefer application APIs, accessibility/UI automation interfaces, or other stable semantic controls over blind coordinate replay.
+- Add foreground-app checks, timeouts, cancellation, and safe handling for missing or unexpected UI state.
+
+**Exit criteria**
+
+- A user can request an allowed application launch and see which application ForgeOS intends to open.
+- Unsupported applications and launch requests outside the configured policy fail clearly without attempting execution.
+- The agent can observe enough application state to distinguish a ready screen from a failed or unexpected launch.
+
+## Phase 3 — Explicit teaching and local skill capture
+
+**Build**
+
+- Add a deliberate teach mode with a clear start/stop indicator and an explanation of what is captured.
+- Capture only the minimum structured interaction evidence needed to describe the workflow; do not capture continuously outside teach mode.
+- Let the user review, redact, rename, and discard a demonstration before saving it.
+- Store approved skills locally in a versioned, inspectable format; separate workflow data from private episodic memory.
+
+**Exit criteria**
+
+- The user can teach one supported workflow, inspect the captured steps, and save or discard it.
+- No skill is activated or shared without the user's explicit action.
+- Teach mode can be cancelled, and its temporary data is removed when the user discards the demonstration.
+
+## Phase 4 — Replay, adaptation, and verification
+
+**Build**
+
+- Match a natural-language request to an installed skill and check its prerequisites before execution.
+- Show a concise action plan and obtain confirmation when required by the risk policy.
+- Execute steps against observed application state, with bounded retries and recovery paths.
+- Add task-specific verification, such as checking a visible state change, a saved record, or an expected file.
+- Stop and ask when the interface differs materially from the learned workflow.
+
+**Exit criteria**
+
+- A user can ask ForgeOS to run a saved workflow, observe progress, and cancel it.
+- Each task ends with verified success, partial completion, or a specific failure reason.
+- Destructive or externally consequential actions cannot be silently replayed from a demonstration.
+
+## Phase 5 — Memory, refinement, and reliability
+
+**Build**
+
+- Add local task history and semantic memory with explicit scopes, retention, inspection, and deletion.
+- Keep scratchpad/model orchestration separate from durable user-facing history, following the memory-mode patterns in the model integration guide.
+- Allow users to correct a skill after failed or changed application flows and preserve its previous version.
+- Build repeatable evaluation cases for success, recovery, unexpected UI changes, and permission denial.
+
+**Exit criteria**
+
+- A user can review and delete stored task data and can revert a skill to a prior version.
+- Evaluations detect regressions in both completion and safety behavior.
+- The agent does not confuse inferred outcomes with independently verified results.
+
+## Phase 6 — Broaden platform and application coverage
+
+**Build**
+
+- Add application adapters behind stable interfaces rather than coupling task logic to one automation backend.
+- Expand operating-system and application coverage based on user demand and test availability.
+- Test accessibility, localization, scaling, latency, and application-version differences.
+- Publish compatibility metadata and clearly communicate unsupported workflows.
+
+**Exit criteria**
+
+- Each supported platform/application combination has its own execution and verification coverage.
+- A skill is offered only where its declared requirements and permissions are satisfied.
+
+## Phase 7 — Optional shared learning and distribution
+
+**Build**
+
+- Add a separate, disabled-by-default contribution setting with local filtering, preview, and queue controls.
+- Accept only schema-validated, minimized evidence under an explicit consent policy; do not upload raw desktop traces by default.
+- Evaluate candidate skill improvements in isolation and publish immutable, signed packages.
+- Add staged rollout, local signature and compatibility checks, revocation, and rollback.
+
+**Exit criteria**
+
+- Local task execution works with contribution disabled or the network unavailable.
+- A user can stop contribution and clear pending uploads.
+- No candidate skill is installed without integrity verification and local policy checks.
+- Releases can be halted and rolled back without requiring a healthy cloud service.
+
+## Product measures
+
+Track a small set of measures across phases:
+
+| Measure | What it evaluates |
+| --- | --- |
+| Verified completion rate | Whether tasks achieve their stated outcome |
+| False-success rate | Whether ForgeOS reports success without sufficient evidence |
+| Recovery and cancellation | Whether the agent handles errors and user stop requests correctly |
+| User intervention rate | Whether the workflow is understandable and appropriately cautious |
+| Permission-policy violations | Whether actions exceed the user's grant |
+| Privacy-policy violations | Whether data is captured, retained, or shared outside policy |
+| Regression rate | Whether a skill or release breaks previously supported tasks |
+
+Establish baselines on a representative, consented task set before setting numeric targets. Report results by task, platform, application, and verification method where sample sizes allow.
+
+See the [mission](./mission.md) for product principles and [techstach](./techstach.md) for the proposed stack.

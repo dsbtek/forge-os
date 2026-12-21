@@ -1,6 +1,6 @@
 # ForgeOS — Cross-Machine Learning Architecture
 
-*Architecture proposal · Version 1.0 · December 2026*
+Architecture proposal · Version 1.0 · December 2026
 
 ForgeOS should use a **local-first, cloud-optional learning architecture with staged skill releases**. Every installation can learn from its own experience without an internet connection. Users who explicitly enable cloud learning can contribute approved, privacy-filtered execution evidence to a shared improvement pipeline. Improvements are tested before being distributed to other installations.
 
