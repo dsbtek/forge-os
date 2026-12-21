@@ -1,0 +1,73 @@
+# Phase 0 Permission Model
+
+## Security boundary
+
+The user grants ForgeOS limited capabilities. A model-generated plan, application content, or saved skill cannot create or broaden a grant. The Rust runtime must authorize every action immediately before dispatching it to an application adapter.
+
+Unknown capabilities and unavailable controls are denied. A denial must be visible in the task result; the agent must not retry through a different, broader mechanism.
+
+## Grant scopes
+
+| Scope | Meaning | Default |
+| --- | --- | --- |
+| `app.launch` | Launch an allow-listed desktop application | Ask before launch |
+| `ui.observe` | Read accessible state from the active, task-approved application | Ask when teaching or execution begins |
+| `ui.activate` | Activate a specific observed control | Ask per task; sensitive actions still require confirmation |
+| `ui.type_text` | Enter user-provided or reviewed text in a specific control | Ask per task; never read clipboard implicitly |
+| `browser.navigate` | Navigate Firefox to an explicitly supplied or reviewed URL | Ask per task |
+| `document.create` | Create a new Writer document at a user-approved location | Ask per task |
+| `document.edit` | Edit a user-selected document | Ask per task |
+| `document.overwrite` | Replace existing document contents | Fresh confirmation for each operation |
+| `file.delete` | Delete a file or document | Denied in the initial profile |
+| `shell.execute` | Run an operating-system command | Denied in the initial profile |
+| `credential.access` | Read or enter stored credentials, cookies, or secrets | Denied in the initial profile |
+| `screen.capture` | Capture pixels from the desktop | Denied by default; not required for Phase 0 |
+| `network.upload` | Send local data to a remote destination | Denied unless explicitly approved for a specific user task |
+
+Approvals may be granted once for a task or for the duration of a clearly identified session. Persisted grants are out of scope for the initial implementation. A skill can declare required capabilities but cannot grant them.
+
+## Risk and approval rules
+
+1. **Low-risk, read-only observation:** limit observations to the active application and current task; provide a visible indication while observation is active.
+2. **Reversible interaction:** require task-level approval for actions such as navigation, typing, or creating a new document.
+3. **Consequential actions:** obtain fresh confirmation immediately before form submission, sending, purchasing, publishing, account changes, downloads, overwrites, or sharing.
+4. **Prohibited actions:** deny shell execution, credential access, silent screen capture, destructive file operations, and privilege elevation in the initial profile.
+5. **Uncertain state:** stop and ask instead of guessing, retrying broadly, or changing the permission scope.
+
+The action category is determined by the runtime policy, not by model self-classification or skill-provided labels.
+
+## Teaching controls
+
+- Teaching starts only after an explicit user command and shows a persistent active indicator.
+- The user can pause or stop teaching immediately; stopping also stops further capture.
+- Capture is limited to the selected application and the minimum structured observations needed to form a workflow.
+- Do not collect global keystrokes, clipboard contents, passwords, hidden windows, or background activity.
+- Do not save raw screenshots by default. If a future feature needs them, it requires separate per-session consent and an explicit review/redaction step.
+- Before a demonstration becomes a skill, let the user inspect, redact, rename, save, or discard it.
+- Discarding a demonstration clears its temporary raw data.
+
+## Execution controls
+
+- Show the selected skill, target application, and concise plan before starting.
+- Display progress and provide an always-available stop/cancel control.
+- Check the foreground application and expected state before each consequential step.
+- Use bounded timeouts and retries; unexpected state or permission denial ends the affected step safely.
+- Cancellation prevents new actions. If an operation is already in progress, stop at the earliest safe boundary and report what may have completed.
+- Report `succeeded`, `partially_succeeded`, `failed`, or `cancelled`; never turn an attempted action into a success claim without verification.
+
+## Data handling
+
+- Store approved skills and task metadata locally. Do not upload data in the initial profile.
+- Keep temporary observation separate from saved skills and task history.
+- Do not log document contents, page text, typed secrets, raw screenshots, or full action traces.
+- Provide user controls to inspect and delete skills, task history, and any retained demonstration data.
+- Clear discarded temporary demonstrations immediately. Retention for saved skills and task history must be visible and configurable before execution features ship.
+- Any future cloud contribution requires separate opt-in, preview, minimization, and queue-clear controls.
+
+## Required enforcement tests
+
+- Unknown and undeclared capabilities are denied even if present in a model plan or skill.
+- A skill cannot execute overwrite, upload, form submission, or other consequential actions without fresh confirmation.
+- Stopping teaching ends capture; discarded temporary data is not retained.
+- A task cannot act on a different foreground application than the one it was authorized for.
+- A denied or failed action is reported as such, with no silent fallback to shell, screenshot, or coordinate control.

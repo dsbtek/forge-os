@@ -1,0 +1,33 @@
+# Phase 0 — Safe Operating Boundary
+
+Phase 0 defines the product and security boundary before ForgeOS gains desktop-control capabilities. It is a design milestone: the current CLI can ask a local model for a plan, but it does not observe or control desktop applications.
+
+## Decisions
+
+- **Initial platform profile:** x86-64 Linux, with Ubuntu 24.04 LTS and GNOME on Wayland as the first validation target.
+- **Initial applications:** Firefox and LibreOffice Writer.
+- **Automation preference:** application interfaces and Linux accessibility APIs (AT-SPI2) before image-based or coordinate-driven interaction.
+- **Learning mode:** explicit, visible, user-started teaching only. No background monitoring.
+- **Data boundary:** local-only by default; no cloud contribution in the initial product.
+- **Skills:** versioned JSON manifests, validated against [skill-v1.schema.json](./skill-v1.schema.json).
+
+These are the initial support targets, not a claim that the current prototype already supports them. Other Linux distributions, desktop environments, applications, and packaging formats remain unsupported until tested.
+
+## Specifications
+
+- [Platform scope](./platform-scope.md) — supported profile and initial application boundaries.
+- [Permission model](./permission-model.md) — grants, approvals, teaching, cancellation, and retention.
+- [Skill format](./skill-format.md) — workflow structure, capability mapping, and validation rules.
+- [Threat model](./threat-model.md) — threats, mitigations, and release-blocking conditions.
+
+## Phase 0 acceptance checklist
+
+- [x] Initial OS, desktop environment, and applications selected.
+- [x] Permission defaults and user controls specified.
+- [x] Version 1 skill manifest schema defined with a valid example.
+- [x] Threats mapped to mitigations and acceptance tests.
+- [x] Roadmap updated to distinguish design specifications from later runtime implementation.
+
+## Handoff to Phase 1
+
+Phase 1 must implement the lifecycle and policy boundaries described here before any desktop actions are enabled. Any implementation that cannot enforce the permission model or verify the skill schema must remain in planning-only mode.

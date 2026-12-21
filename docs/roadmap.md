@@ -6,16 +6,19 @@ This roadmap turns the mission into a sequence of testable capabilities. Each ph
 
 **Build**
 
-- Document supported operating systems, desktop environments, and initial target applications.
-- Define the permission model, user-visible teaching controls, sensitive-action policy, and data retention behavior.
-- Specify a versioned skill format for prerequisites, actions, permissions, recovery, and success checks.
-- Define threat cases for prompt injection, untrusted application content, and malformed or outdated skills.
+- Set the initial Linux desktop profile and first applications in the [Phase 0 scope](./phase-0/platform-scope.md).
+- Define action grants, teaching controls, sensitive-action approvals, and data handling in the [permission model](./phase-0/permission-model.md).
+- Specify a versioned skill format and machine-readable schema in the [skill format](./phase-0/skill-format.md).
+- Record threats and required controls in the [threat model](./phase-0/threat-model.md).
 
 **Exit criteria**
 
-- A user can tell when teaching or execution is active and can stop it immediately.
-- Every proposed action maps to an approved capability; actions outside the grant are denied or require user confirmation.
-- Demonstration and task data have documented local storage, inspection, and deletion behavior.
+- The target OS profile and initial applications are explicit, with unsupported environments clearly identified.
+- The permission model defines default-deny behavior, approvals, cancellation, and data retention.
+- The skill schema validates a sample workflow and requires declared capabilities and verification.
+- Threat cases map to concrete mitigations and testable acceptance criteria.
+
+Phase 0 produces specifications; it does not yet enable desktop observation or action. Runtime enforcement and user-facing controls are implemented in later phases.
 
 ## Phase 1 — Local agent foundation
 
