@@ -4,7 +4,7 @@ use std::process::Command;
 use super::LaunchTarget;
 
 mod accessibility;
-pub use accessibility::observe;
+pub use accessibility::{observe, record_teaching};
 
 struct LaunchSpec {
     program: &'static str,

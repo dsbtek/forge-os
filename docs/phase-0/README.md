@@ -1,6 +1,6 @@
 # Phase 0 — Safe Operating Boundary
 
-Phase 0 defines the product and security boundary before ForgeOS gains desktop-control capabilities. It is a design milestone: the current CLI can ask a local model for a plan, but it does not observe or control desktop applications.
+Phase 0 defines the product and security boundary for desktop capabilities. The CLI now has early consent-gated Linux application launch, read-only AT-SPI observation, and non-executable teaching-trace capture; model-generated plans still do not execute, and UI interaction remains disabled.
 
 ## Decisions
 

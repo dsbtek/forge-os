@@ -1,6 +1,6 @@
 # ForgeOS Project Structure
 
-The project is organized by responsibility so the model can propose work without owning desktop permissions or application execution. The CLI, configuration, local model client, planning validation, placeholder skill catalog, explicitly confirmed Linux application launcher, and consent-gated read-only AT-SPI observation are implemented. UI interaction and persistence remain future work.
+The project is organized by responsibility so the model can propose work without owning desktop permissions or application execution. The CLI, configuration, local model client, planning validation, placeholder skill catalog, explicitly confirmed Linux application launcher, consent-gated read-only AT-SPI observation, and reviewed local teaching-trace drafts are implemented. UI interaction and executable skill authoring remain future work.
 
 ## Current Rust layout
 
@@ -13,7 +13,11 @@ src/
 │   ├── mod.rs              # Allow-listed launch targets and platform dispatch
 │   ├── linux.rs            # Fixed Linux executable/argument mappings
 │   └── linux/
-│       └── accessibility.rs # Consent-gated, bounded AT-SPI observation
+│       └── accessibility.rs # Consent-gated AT-SPI observation and teaching capture
+├── skills/
+│   ├── mod.rs
+│   ├── catalog.rs          # Declared operations; none execute yet
+│   └── teaching.rs         # Reviewable, non-executable local trace drafts
 ├── model/
 │   ├── mod.rs
 │   ├── client.rs           # Local OpenAI-compatible HTTP client
@@ -24,9 +28,6 @@ src/
 │   └── prompt.rs           # Planning-only system prompt
 ├── policy/
 │   └── mod.rs              # Plan shape and app/operation checks
-└── skills/
-    ├── mod.rs
-    └── catalog.rs          # Declared operations; none execute yet
 ```
 
 ## Intended growth

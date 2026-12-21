@@ -40,7 +40,9 @@ The action category is determined by the runtime policy, not by model self-class
 
 - Teaching starts only after an explicit user command and shows a persistent active indicator.
 - The user can pause or stop teaching immediately; stopping also stops further capture.
-- Capture is limited to the selected application and the minimum structured observations needed to form a workflow.
+- Capture is limited to the selected application's active window and the minimum structured observations needed to form a workflow.
+- The initial Linux recorder may collect focus, state, selection, and accessibility-tree-change events only. It must not subscribe to keyboard or text-change events; accessible names can still contain private or typed text and must be reviewable and redacted by default.
+- A CLI teaching indicator is visible in the terminal; it is not a desktop-wide overlay.
 - A one-shot observation reads only a bounded set of accessible names and roles from the selected application's active window. UI labels may contain private information; show that warning before consent. Do not store the result or send it to the model.
 - Do not collect global keystrokes, clipboard contents, passwords, hidden windows, or background activity.
 - Do not save raw screenshots by default. If a future feature needs them, it requires separate per-session consent and an explicit review/redaction step.

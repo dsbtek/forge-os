@@ -34,6 +34,11 @@ pub enum Command {
         #[arg(value_enum)]
         application: crate::desktop::LaunchTarget,
     },
+    /// Ask for consent and record a bounded semantic teaching trace
+    Teach {
+        #[arg(value_enum)]
+        application: crate::desktop::LaunchTarget,
+    },
     /// Ask the model for a structured plan without executing actions
     Plan {
         /// The computer task to plan

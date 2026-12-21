@@ -58,6 +58,8 @@ Version 1 uses JSON, matching the Rust prototype's existing `serde_json` depende
 
 The example uses references to task-provided values rather than embedding private text or file paths in the skill. Runtime adapter contracts must validate operation-specific parameters; a structurally valid manifest is not by itself authorization to execute.
 
+The current teaching recorder saves a separate `reference_trace` draft, not a Version 1 skill manifest. Such drafts are marked non-executable and must not be loaded as workflows. A later authoring step must map user-reviewed intent into schema-valid skill operations and verifications before a skill can be considered for execution.
+
 ## Required fields
 
 | Field | Requirement |

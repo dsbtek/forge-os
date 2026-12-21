@@ -1,10 +1,23 @@
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use atspi::{proxy::accessible::ObjectRefExt, AccessibilityConnection, State};
-use tokio::time::timeout;
+use atspi::{
+    events::{
+        focus::FocusEvent,
+        object::{ChildrenChangedEvent, SelectionChangedEvent, StateChangedEvent},
+    },
+    proxy::accessible::ObjectRefExt,
+    AccessibilityConnection, Event, FocusEvents, ObjectEvents, ObjectRefOwned, State,
+};
+use futures_util::StreamExt;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    time::{interval, sleep_until, timeout, Instant, MissedTickBehavior},
+};
 
-use crate::desktop::{LaunchTarget, Observation, ObservedNode};
+use crate::desktop::{
+    LaunchTarget, Observation, ObservedNode, SemanticEvent, MAX_SEMANTIC_EVENTS,
+};
 
 const MAX_DEPTH: usize = 5;
 const MAX_NODES: usize = 64;
@@ -12,6 +25,8 @@ const MAX_CHILDREN_PER_NODE: usize = 16;
 const MAX_REGISTERED_APPS: usize = 128;
 const MAX_APP_WINDOWS: usize = 16;
 const MAX_NAME_CHARS: usize = 160;
+const MAX_ANCESTOR_DEPTH: usize = 32;
+const MAX_TEACHING_SECONDS: u64 = 10 * 60;
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn observe(target: LaunchTarget) -> Result<Observation> {
@@ -24,6 +39,139 @@ async fn observe_inner(target: LaunchTarget) -> Result<Observation> {
     let connection = AccessibilityConnection::new()
         .await
         .context("Could not connect to the Linux accessibility bus")?;
+    let (_, active_window) = resolve_active_window(&connection, target).await?;
+
+    let mut pending = vec![(active_window, 0usize)];
+    let mut nodes = Vec::new();
+    let mut truncated = false;
+
+    while let Some((reference, depth)) = pending.pop() {
+        if reference.is_null() {
+            continue;
+        }
+        let proxy = reference
+            .as_accessible_proxy(connection.connection())
+            .await
+            .context("Could not inspect an accessible UI element")?;
+        let name = proxy
+            .name()
+            .await
+            .context("Could not read an accessible UI element name")?;
+        let role = proxy
+            .get_role()
+            .await
+            .context("Could not read an accessible UI element role")?;
+        nodes.push(ObservedNode {
+            depth,
+            role: format!("{role:?}"),
+            name: bounded_name(&name),
+        });
+
+        if depth >= MAX_DEPTH {
+            if proxy
+                .child_count()
+                .await
+                .context("Could not count accessible UI element children")?
+                > 0
+            {
+                truncated = true;
+            }
+            continue;
+        }
+
+        let child_count = proxy
+            .child_count()
+            .await
+            .context("Could not count accessible UI element children")?
+            .max(0) as usize;
+        let child_limit = child_count.min(MAX_CHILDREN_PER_NODE);
+        if child_count > child_limit {
+            truncated = true;
+        }
+
+        let available = MAX_NODES.saturating_sub(nodes.len() + pending.len());
+        if child_limit > available {
+            truncated = true;
+        }
+        let child_limit = child_limit.min(available);
+        for index in (0..child_limit).rev() {
+            let child = proxy
+                .get_child_at_index(index as i32)
+                .await
+                .with_context(|| format!("Could not access UI child {index}"))?;
+            if !child.is_null() {
+                pending.push((child, depth + 1));
+            }
+        }
+    }
+
+    Ok(Observation {
+        application: target.display_name(),
+        notice: "Read-only accessibility names and roles from the active window. ForgeOS does not store or send this result.",
+        truncated,
+        nodes,
+    })
+}
+
+pub async fn record_teaching(target: LaunchTarget) -> Result<Option<Vec<SemanticEvent>>> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let (application_root, _) = timeout(
+        OBSERVATION_TIMEOUT,
+        resolve_active_window(&connection, target),
+    )
+    .await
+    .context("Timed out while locating the selected application's active window")??;
+    let application_bus = application_root
+        .name_as_str()
+        .context("Selected application has no accessibility bus name")?
+        .to_owned();
+
+    connection
+        .register_event::<FocusEvent>()
+        .await
+        .context("Could not register for accessibility focus events")?;
+    connection
+        .register_event::<StateChangedEvent>()
+        .await
+        .context("Could not register for accessibility state events")?;
+    connection
+        .register_event::<SelectionChangedEvent>()
+        .await
+        .context("Could not register for accessibility selection events")?;
+    connection
+        .register_event::<ChildrenChangedEvent>()
+        .await
+        .context("Could not register for accessibility tree-change events")?;
+
+    eprintln!(
+        "TEACHING ACTIVE for {}. Only focus/state/selection/tree events in its active window are recorded. Enter pause, resume, stop, or cancel.",
+        target.display_name()
+    );
+    let capture = capture_events(
+        &connection,
+        &application_root,
+        &application_bus,
+        target.display_name(),
+    )
+    .await;
+    let cleanup = deregister_teaching_events(&connection).await;
+
+    match (capture, cleanup) {
+        (Ok(events), Ok(())) => Ok(events),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => Err(error.context("Could not stop AT-SPI teaching event capture")),
+        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
+            "Could not deregister AT-SPI events cleanly: {cleanup_error:#}"
+        ))),
+    }
+}
+
+async fn resolve_active_window(
+    connection: &AccessibilityConnection,
+    target: LaunchTarget,
+) -> Result<(ObjectRefOwned, ObjectRefOwned)> {
     let registry_root = connection
         .root_accessible_on_registry()
         .await
@@ -111,76 +259,234 @@ async fn observe_inner(target: LaunchTarget) -> Result<Observation> {
         );
     }
 
-    let mut pending = vec![(active_windows.remove(0), 0usize)];
-    let mut nodes = Vec::new();
-    let mut truncated = false;
+    Ok((application_root, active_windows.remove(0)))
+}
 
-    while let Some((reference, depth)) = pending.pop() {
-        if reference.is_null() {
-            continue;
-        }
-        let proxy = reference
-            .as_accessible_proxy(connection.connection())
-            .await
-            .context("Could not inspect an accessible UI element")?;
-        let name = proxy
-            .name()
-            .await
-            .context("Could not read an accessible UI element name")?;
-        let role = proxy
-            .get_role()
-            .await
-            .context("Could not read an accessible UI element role")?;
-        nodes.push(ObservedNode {
-            depth,
-            role: format!("{role:?}"),
-            name: bounded_name(&name),
-        });
+async fn capture_events(
+    connection: &AccessibilityConnection,
+    application_root: &ObjectRefOwned,
+    application_bus: &str,
+    application_label: &str,
+) -> Result<Option<Vec<SemanticEvent>>> {
+    let deadline = Instant::now() + Duration::from_secs(MAX_TEACHING_SECONDS);
+    let mut status = interval(Duration::from_secs(15));
+    status.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    status.tick().await;
+    let event_stream = connection.event_stream();
+    tokio::pin!(event_stream);
+    let mut terminal = BufReader::new(tokio::io::stdin());
+    let mut input = String::new();
+    let mut paused = false;
+    let mut recorded = Vec::new();
 
-        if depth >= MAX_DEPTH {
-            if proxy
-                .child_count()
-                .await
-                .context("Could not count accessible UI element children")?
-                > 0
-            {
-                truncated = true;
+    loop {
+        input.clear();
+        tokio::select! {
+            read = terminal.read_line(&mut input) => {
+                if read.context("Could not read teaching control from terminal")? == 0 {
+                    eprintln!("Teaching cancelled; temporary events discarded.");
+                    return Ok(None);
+                }
+                match parse_teaching_command(&input) {
+                    TeachingCommand::Pause => {
+                        paused = true;
+                        eprintln!("TEACHING PAUSED. Enter resume, stop, or cancel.");
+                    }
+                    TeachingCommand::Resume => {
+                        paused = false;
+                        eprintln!("TEACHING ACTIVE. Enter pause, stop, or cancel.");
+                    }
+                    TeachingCommand::Stop => break,
+                    TeachingCommand::Cancel => {
+                        eprintln!("Teaching cancelled; temporary events discarded.");
+                        return Ok(None);
+                    }
+                    TeachingCommand::Invalid => {
+                        eprintln!("Enter pause, resume, stop, or cancel.");
+                    }
+                }
             }
-            continue;
-        }
-
-        let child_count = proxy
-            .child_count()
-            .await
-            .context("Could not count accessible UI element children")?
-            .max(0) as usize;
-        let child_limit = child_count.min(MAX_CHILDREN_PER_NODE);
-        if child_count > child_limit {
-            truncated = true;
-        }
-
-        let available = MAX_NODES.saturating_sub(nodes.len() + pending.len());
-        if child_limit > available {
-            truncated = true;
-        }
-        let child_limit = child_limit.min(available);
-        for index in (0..child_limit).rev() {
-            let child = proxy
-                .get_child_at_index(index as i32)
+            event = event_stream.next() => {
+                let event = event.context("AT-SPI teaching event stream ended")?
+                    .context("Could not read an AT-SPI teaching event")?;
+                if paused {
+                    continue;
+                }
+                let Some((kind, item, detail)) = semantic_event_parts(event) else {
+                    continue;
+                };
+                let event = timeout(
+                    OBSERVATION_TIMEOUT,
+                    read_semantic_event(connection, application_root, application_bus, kind, item, detail),
+                )
                 .await
-                .with_context(|| format!("Could not access UI child {index}"))?;
-            if !child.is_null() {
-                pending.push((child, depth + 1));
+                .context("Timed out while inspecting a teaching event")??;
+                if let Some(event) = event {
+                    recorded.push(event);
+                    if recorded.len() == MAX_SEMANTIC_EVENTS {
+                        eprintln!("Teaching stopped at the {}-event limit.", MAX_SEMANTIC_EVENTS);
+                        break;
+                    }
+                }
+            }
+            _ = sleep_until(deadline) => {
+                eprintln!("Teaching stopped at the 10-minute limit.");
+                break;
+            }
+            _ = status.tick() => {
+                if paused {
+                    eprintln!("TEACHING PAUSED for {} ({} semantic events). Enter resume, stop, or cancel.",
+                        application_label, recorded.len());
+                } else {
+                    eprintln!("TEACHING ACTIVE for {} ({} semantic events). Enter pause, resume, stop, or cancel.",
+                        application_label, recorded.len());
+                }
             }
         }
     }
 
-    Ok(Observation {
-        application: target.display_name(),
-        notice: "Read-only accessibility names and roles from the active window. ForgeOS does not store or send this result.",
-        truncated,
-        nodes,
-    })
+    eprintln!("Teaching stopped; {} temporary semantic events captured.", recorded.len());
+    Ok(Some(recorded))
+}
+
+async fn read_semantic_event(
+    connection: &AccessibilityConnection,
+    application_root: &ObjectRefOwned,
+    application_bus: &str,
+    kind: &'static str,
+    item: ObjectRefOwned,
+    detail: Option<String>,
+) -> Result<Option<SemanticEvent>> {
+    if item.is_null()
+        || item.name_as_str() != Some(application_bus)
+        || !belongs_to_active_window(connection, application_root, application_bus, item.clone())
+            .await?
+    {
+        return Ok(None);
+    }
+
+    let proxy = item
+        .as_accessible_proxy(connection.connection())
+        .await
+        .context("Could not access an event's UI element")?;
+    let name = proxy
+        .name()
+        .await
+        .context("Could not read an event's accessible name")?;
+    let role = proxy
+        .get_role()
+        .await
+        .context("Could not read an event's accessible role")?;
+    Ok(Some(SemanticEvent {
+        kind: kind.to_owned(),
+        role: format!("{role:?}"),
+        name: (!name.is_empty()).then(|| bounded_name(&name)),
+        detail,
+    }))
+}
+
+async fn belongs_to_active_window(
+    connection: &AccessibilityConnection,
+    application_root: &ObjectRefOwned,
+    application_bus: &str,
+    item: ObjectRefOwned,
+) -> Result<bool> {
+    let application_path = application_root.path_as_str();
+    let mut current = item;
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        if current.is_null() || current.name_as_str() != Some(application_bus) {
+            return Ok(false);
+        }
+        let proxy = current
+            .as_accessible_proxy(connection.connection())
+            .await
+            .context("Could not inspect a teaching event's parent")?;
+        let parent = proxy
+            .parent()
+            .await
+            .context("Could not inspect a teaching event's parent")?;
+        if parent.is_null() || parent.name_as_str() != Some(application_bus) {
+            return Ok(false);
+        }
+        if parent.path_as_str() == application_path {
+            let state = proxy
+                .get_state()
+                .await
+                .context("Could not verify the teaching event's active window")?;
+            return Ok(state.contains(State::Active));
+        }
+        current = parent;
+    }
+    Ok(false)
+}
+
+fn semantic_event_parts(event: Event) -> Option<(&'static str, ObjectRefOwned, Option<String>)> {
+    match event {
+        Event::Focus(FocusEvents::Focus(event)) => Some(("focus", event.item, None)),
+        Event::Object(ObjectEvents::StateChanged(event)) => Some((
+            "state_changed",
+            event.item,
+            Some(format!("{:?}={}", event.state, event.enabled)),
+        )),
+        Event::Object(ObjectEvents::SelectionChanged(event)) => {
+            Some(("selection_changed", event.item, None))
+        }
+        Event::Object(ObjectEvents::ChildrenChanged(event)) => Some((
+            "children_changed",
+            event.item,
+            Some(format!("{:?}", event.operation)),
+        )),
+        _ => None,
+    }
+}
+
+async fn deregister_teaching_events(connection: &AccessibilityConnection) -> Result<()> {
+    let mut errors = Vec::new();
+    if let Err(error) = connection.deregister_event::<FocusEvent>().await {
+        errors.push(format!("focus: {error:#}"));
+    }
+    if let Err(error) = connection
+        .deregister_event::<StateChangedEvent>()
+        .await
+    {
+        errors.push(format!("state: {error:#}"));
+    }
+    if let Err(error) = connection
+        .deregister_event::<SelectionChangedEvent>()
+        .await
+    {
+        errors.push(format!("selection: {error:#}"));
+    }
+    if let Err(error) = connection
+        .deregister_event::<ChildrenChangedEvent>()
+        .await
+    {
+        errors.push(format!("tree: {error:#}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!("Failed to deregister AT-SPI events: {}", errors.join("; "))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TeachingCommand {
+    Pause,
+    Resume,
+    Stop,
+    Cancel,
+    Invalid,
+}
+
+fn parse_teaching_command(input: &str) -> TeachingCommand {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "pause" => TeachingCommand::Pause,
+        "resume" => TeachingCommand::Resume,
+        "stop" => TeachingCommand::Stop,
+        "cancel" => TeachingCommand::Cancel,
+        _ => TeachingCommand::Invalid,
+    }
 }
 
 fn target_matches_name(target: LaunchTarget, name: &str) -> bool {
@@ -197,7 +503,8 @@ fn bounded_name(name: &str) -> String {
     let mut chars = name.chars();
     let bounded: String = chars.by_ref().take(MAX_NAME_CHARS).collect();
     if chars.next().is_some() {
-        format!("{bounded}...")
+        let prefix: String = bounded.chars().take(MAX_NAME_CHARS - 3).collect();
+        format!("{prefix}...")
     } else if bounded.is_empty() {
         "(unnamed)".to_owned()
     } else {
@@ -207,7 +514,10 @@ fn bounded_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{bounded_name, target_matches_name, MAX_NAME_CHARS};
+    use super::{
+        bounded_name, parse_teaching_command, target_matches_name, TeachingCommand,
+        MAX_NAME_CHARS,
+    };
     use crate::desktop::LaunchTarget;
 
     #[test]
@@ -223,9 +533,18 @@ mod tests {
     fn accessible_names_are_bounded_and_empty_names_are_explicit() {
         let long_name = "x".repeat(MAX_NAME_CHARS + 1);
         let bounded = bounded_name(&long_name);
-        assert_eq!(bounded.chars().count(), MAX_NAME_CHARS + 3);
+        assert_eq!(bounded.chars().count(), MAX_NAME_CHARS);
         assert!(bounded.ends_with("..."));
         assert_eq!(bounded_name(""), "(unnamed)");
         assert_eq!(bounded_name("Save"), "Save");
+    }
+
+    #[test]
+    fn teaching_controls_are_explicit_and_unrecognized_input_does_not_stop_capture() {
+        assert_eq!(parse_teaching_command("pause\n"), TeachingCommand::Pause);
+        assert_eq!(parse_teaching_command("RESUME\n"), TeachingCommand::Resume);
+        assert_eq!(parse_teaching_command("stop\n"), TeachingCommand::Stop);
+        assert_eq!(parse_teaching_command("cancel\n"), TeachingCommand::Cancel);
+        assert_eq!(parse_teaching_command(""), TeachingCommand::Invalid);
     }
 }

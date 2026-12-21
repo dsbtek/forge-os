@@ -102,7 +102,7 @@ Changes to permissions or verification requirements should be reviewed as meanin
 
 1. Rust task lifecycle, model gateway, structured plans, and policy boundary.
 2. One-platform application launching and bounded, consent-gated state observation.
-3. Explicit teaching, inspectable local skills, and local persistence.
+3. Explicit teaching traces, user review, private local persistence, then authoring executable skills.
 4. Controlled replay, task-specific verification, cancellation, and recovery.
 5. Additional adapters and optional memory retrieval based on measured needs.
 6. Cloud learning and signed skill distribution only after local execution is reliable.

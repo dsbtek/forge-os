@@ -56,15 +56,17 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 **Build**
 
 - Add a deliberate teach mode with a clear start/stop indicator and an explanation of what is captured.
-- Capture only the minimum structured interaction evidence needed to describe the workflow; do not capture continuously outside teach mode.
-- Let the user review, redact, rename, and discard a demonstration before saving it.
-- Store approved skills locally in a versioned, inspectable format; separate workflow data from private episodic memory.
+- Capture only target-app focus, state, selection, and accessibility-tree events during an explicitly started session; do not subscribe to keyboard or text-change events.
+- Let the user pause, stop, cancel, review, redact names by default, rename, and discard a demonstration before saving it.
+- Store reviewed local drafts separately from executable skill manifests and private episodic memory.
 
 **Exit criteria**
 
-- The user can teach one supported workflow, inspect the captured steps, and save or discard it.
-- No skill is activated or shared without the user's explicit action.
-- Teach mode can be cancelled, and its temporary data is removed when the user discards the demonstration.
+- The user can teach one supported application flow, inspect/redact the semantic trace, and explicitly save or discard a local reference draft.
+- Drafts are non-executable, remain local, and are not sent to the model or shared.
+- Teach mode has explicit pause, stop, and cancel controls plus a bounded duration and event count.
+
+**Implemented initial slice:** `cargo run -- teach firefox` and `cargo run -- teach writer` capture at most 50 events for up to 10 minutes from the selected application's active window. The user controls the session in the terminal; names are redacted by default during review, and saving requires a second explicit confirmation. Drafts are private local JSON files marked `executable: false`. Conversion into Version 1 skill manifests and action authoring remain future work because AT-SPI events do not reliably identify user intent, clicks, or typed text.
 
 ## Phase 4 — Replay, adaptation, and verification
 

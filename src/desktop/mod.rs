@@ -2,6 +2,8 @@
 use anyhow::{bail, Result};
 use clap::ValueEnum;
 
+pub const MAX_SEMANTIC_EVENTS: usize = 50;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum LaunchTarget {
     Firefox,
@@ -9,6 +11,13 @@ pub enum LaunchTarget {
 }
 
 impl LaunchTarget {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Firefox => "firefox",
+            Self::Writer => "libreoffice-writer",
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Firefox => "Firefox",
@@ -21,7 +30,7 @@ impl LaunchTarget {
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::{launch, observe};
+pub use linux::{launch, observe, record_teaching};
 
 #[cfg(not(target_os = "linux"))]
 pub fn launch(_target: LaunchTarget) -> Result<u32> {
@@ -31,6 +40,11 @@ pub fn launch(_target: LaunchTarget) -> Result<u32> {
 #[cfg(not(target_os = "linux"))]
 pub async fn observe(_target: LaunchTarget) -> Result<Observation> {
     bail!("Desktop accessibility observation is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn record_teaching(_target: LaunchTarget) -> Result<Option<Vec<SemanticEvent>>> {
+    bail!("Desktop teaching capture is currently supported only on Linux")
 }
 
 #[derive(serde::Serialize)]
@@ -46,4 +60,12 @@ pub struct ObservedNode {
     pub depth: usize,
     pub role: String,
     pub name: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SemanticEvent {
+    pub kind: String,
+    pub role: String,
+    pub name: Option<String>,
+    pub detail: Option<String>,
 }

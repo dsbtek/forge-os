@@ -5,11 +5,11 @@ use std::io::{self, Write};
 
 use crate::{
     config::{Cli, Command, Settings},
-    desktop::{self, LaunchTarget},
+    desktop::{self, LaunchTarget, SemanticEvent},
     model::ModelClient,
     planning::Plan,
     policy::{missing_required_input, validate_plan_for_task},
-    skills::catalog,
+    skills::{self, catalog},
 };
 
 pub async fn run() -> Result<()> {
@@ -40,6 +40,19 @@ pub async fn run() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&observation)?);
             } else {
                 println!("Observation cancelled.");
+            }
+        }
+        Command::Teach { application } => {
+            if confirm_teaching(application)? {
+                if let Some(events) = desktop::record_teaching(application).await? {
+                    if events.is_empty() {
+                        println!("No supported semantic events were captured; nothing was saved.");
+                    } else {
+                        review_and_save_teaching_trace(application, events)?;
+                    }
+                }
+            } else {
+                println!("Teaching cancelled.");
             }
         }
         Command::Plan { task } => {
@@ -100,6 +113,123 @@ fn observation_confirmed(response: &str) -> bool {
     )
 }
 
+fn confirm_teaching(application: LaunchTarget) -> Result<bool> {
+    eprint!(
+        "Start teaching in the active {} window? Accessible names may contain private or typed text. ForgeOS does not subscribe to keyboard or text-change events and does not read the clipboard or capture screenshots. Saving is a separate step. [y/N] ",
+        application.display_name()
+    );
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(launch_confirmed(&response))
+}
+
+fn review_and_save_teaching_trace(
+    application: LaunchTarget,
+    events: Vec<SemanticEvent>,
+) -> Result<()> {
+    eprintln!(
+        "Review {} semantic events. Choose keep, redact-name (default), or discard for each; type cancel to discard the whole trace.",
+        events.len()
+    );
+    let mut reviewed = Vec::new();
+    for (index, mut event) in events.into_iter().enumerate() {
+        eprintln!(
+            "{}. kind={} role={} name={:?} detail={:?}",
+            index + 1,
+            event.kind,
+            event.role,
+            event.name,
+            event.detail
+        );
+        loop {
+            eprint!("[k]eep name, [r]edact name, [d]iscard event, cancel whole trace [r]: ");
+            io::stderr().flush()?;
+            let mut response = String::new();
+            if io::stdin().read_line(&mut response)? == 0 {
+                println!("Review ended; the temporary teaching trace was discarded.");
+                return Ok(());
+            }
+            match parse_draft_review_choice(&response) {
+                Some(DraftReviewChoice::Keep) => {
+                    reviewed.push(event);
+                    break;
+                }
+                Some(DraftReviewChoice::Redact) => {
+                    event.name = None;
+                    reviewed.push(event);
+                    break;
+                }
+                Some(DraftReviewChoice::Discard) => break,
+                Some(DraftReviewChoice::Cancel) => {
+                    println!("Review cancelled; the temporary teaching trace was discarded.");
+                    return Ok(());
+                }
+                None => eprintln!("Choose k, r, d, or cancel."),
+            }
+        }
+    }
+
+    if reviewed.is_empty() {
+        println!("No events remain after review; nothing was saved.");
+        return Ok(());
+    }
+
+    let name = loop {
+        eprint!("Name this reference-only teaching draft (max 120 characters; cancel to discard): ");
+        io::stderr().flush()?;
+        let mut response = String::new();
+        if io::stdin().read_line(&mut response)? == 0 {
+            println!("Review ended; the temporary teaching trace was discarded.");
+            return Ok(());
+        }
+        if response.trim().eq_ignore_ascii_case("cancel") {
+            println!("Review cancelled; the temporary teaching trace was discarded.");
+            return Ok(());
+        }
+        match skills::validate_draft_name(&response) {
+            Ok(name) => break name,
+            Err(error) => eprintln!("{error}"),
+        }
+    };
+
+    let draft: skills::TeachingDraft =
+        skills::new_teaching_draft(name, application, reviewed)?;
+    println!("Reviewed reference-only draft preview:");
+    println!("{}", serde_json::to_string_pretty(&draft)?);
+    eprint!("Save this non-executable draft locally? [y/N] ");
+    io::stderr().flush()?;
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    if !launch_confirmed(&response) {
+        println!("Draft discarded; nothing was saved.");
+        return Ok(());
+    }
+
+    let path = skills::save_teaching_draft(&draft)?;
+    println!("Saved non-executable teaching draft: {}", path.display());
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DraftReviewChoice {
+    Keep,
+    Redact,
+    Discard,
+    Cancel,
+}
+
+fn parse_draft_review_choice(input: &str) -> Option<DraftReviewChoice> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "k" | "keep" => Some(DraftReviewChoice::Keep),
+        "" | "r" | "redact" => Some(DraftReviewChoice::Redact),
+        "d" | "discard" => Some(DraftReviewChoice::Discard),
+        "cancel" => Some(DraftReviewChoice::Cancel),
+        _ => None,
+    }
+}
+
 #[derive(Serialize)]
 struct PlanOutput {
     execution: &'static str,
@@ -109,7 +239,9 @@ struct PlanOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::{launch_confirmed, observation_confirmed};
+    use super::{
+        launch_confirmed, observation_confirmed, parse_draft_review_choice, DraftReviewChoice,
+    };
 
     #[test]
     fn launch_requires_explicit_yes() {
@@ -125,5 +257,26 @@ mod tests {
         assert!(observation_confirmed("YES\n"));
         assert!(!observation_confirmed(""));
         assert!(!observation_confirmed("no\n"));
+    }
+
+    #[test]
+    fn teaching_review_defaults_to_redaction_and_supports_discard() {
+        assert_eq!(
+            parse_draft_review_choice(""),
+            Some(DraftReviewChoice::Redact)
+        );
+        assert_eq!(
+            parse_draft_review_choice("keep"),
+            Some(DraftReviewChoice::Keep)
+        );
+        assert_eq!(
+            parse_draft_review_choice("d\n"),
+            Some(DraftReviewChoice::Discard)
+        );
+        assert_eq!(
+            parse_draft_review_choice("cancel"),
+            Some(DraftReviewChoice::Cancel)
+        );
+        assert_eq!(parse_draft_review_choice("unknown"), None);
     }
 }
