@@ -38,9 +38,30 @@ pub async fn run() -> Result<()> {
             let url = desktop::normalize_navigation_url(&url)?;
             if confirm_navigation(&url)? {
                 let pid = desktop::navigate(&url)?;
-                println!(
-                    "Spawned Firefox navigation process (PID {pid}) for {url}. Page load and final destination are not verified; no further actions were taken."
-                );
+                if confirm_navigation_verification(&url)? {
+                    let verification = desktop::verify_navigation(&url)
+                        .await
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "Firefox navigation process (PID {pid}) was spawned, but URL verification failed: {error:#}"
+                            )
+                        })?;
+                    match verification {
+                        desktop::NavigationVerification::Verified => println!(
+                            "Firefox's address bar exactly matches the requested URL; URL verification passed. No further actions were taken."
+                        ),
+                        desktop::NavigationVerification::Mismatch => println!(
+                            "Firefox's address bar did not match the requested URL; navigation is unverified. No further actions were taken."
+                        ),
+                        desktop::NavigationVerification::AddressBarNotFound => println!(
+                            "Could not identify Firefox's accessible address bar; navigation is unverified. No further actions were taken."
+                        ),
+                    }
+                } else {
+                    println!(
+                        "Spawned Firefox navigation process (PID {pid}). Verification was declined; no further actions were taken."
+                    );
+                }
             } else {
                 println!("Navigation cancelled.");
             }
@@ -114,6 +135,17 @@ fn confirm_navigation(url: &str) -> Result<bool> {
     let mut response = String::new();
     io::stdin().read_line(&mut response)?;
     Ok(launch_confirmed(&response))
+}
+
+fn confirm_navigation_verification(url: &str) -> Result<bool> {
+    eprint!(
+        "Inspect bounded Firefox accessibility roles and toolbar text-entry labels to locate its address bar, then read that value to compare it with {url}? Input labels and the address may contain private information. ForgeOS will not store or send them. [y/N] "
+    );
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(observation_confirmed(&response))
 }
 
 fn confirm_observation(application: LaunchTarget) -> Result<bool> {

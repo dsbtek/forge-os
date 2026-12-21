@@ -7,7 +7,8 @@ use atspi::{
         object::{ChildrenChangedEvent, SelectionChangedEvent, StateChangedEvent},
     },
     proxy::accessible::ObjectRefExt,
-    AccessibilityConnection, Event, FocusEvents, ObjectEvents, ObjectRefOwned, State,
+    proxy::text::TextProxy, AccessibilityConnection, Event, FocusEvents, ObjectEvents,
+    ObjectRefOwned, Role, State,
 };
 use futures_util::StreamExt;
 use tokio::{
@@ -16,7 +17,8 @@ use tokio::{
 };
 
 use crate::desktop::{
-    LaunchTarget, Observation, ObservedNode, SemanticEvent, MAX_SEMANTIC_EVENTS,
+    LaunchTarget, NavigationVerification, Observation, ObservedNode, SemanticEvent,
+    MAX_SEMANTIC_EVENTS,
 };
 
 const MAX_DEPTH: usize = 5;
@@ -26,6 +28,7 @@ const MAX_REGISTERED_APPS: usize = 128;
 const MAX_APP_WINDOWS: usize = 16;
 const MAX_NAME_CHARS: usize = 160;
 const MAX_ANCESTOR_DEPTH: usize = 32;
+const MAX_NAVIGATION_TEXT_CHARS: usize = 2048;
 const MAX_TEACHING_SECONDS: u64 = 10 * 60;
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -33,6 +36,100 @@ pub async fn observe(target: LaunchTarget) -> Result<Observation> {
     timeout(OBSERVATION_TIMEOUT, observe_inner(target))
         .await
         .context("AT-SPI observation timed out after 10 seconds")?
+}
+
+pub async fn verify_navigation(expected_url: &str) -> Result<NavigationVerification> {
+    timeout(OBSERVATION_TIMEOUT, verify_navigation_inner(expected_url))
+        .await
+        .context("Firefox URL-bar verification timed out after 10 seconds")?
+}
+
+async fn verify_navigation_inner(expected_url: &str) -> Result<NavigationVerification> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let (_, active_window) = resolve_active_window(&connection, LaunchTarget::Firefox).await?;
+
+    let mut pending = vec![(active_window, 0usize, false)];
+    let mut inspected_nodes = 0usize;
+    let mut address_bar_found = false;
+
+    while let Some((reference, depth, inside_toolbar)) = pending.pop() {
+        if reference.is_null() || inspected_nodes >= MAX_NODES {
+            continue;
+        }
+        inspected_nodes += 1;
+        let proxy = reference
+            .as_accessible_proxy(connection.connection())
+            .await
+            .context("Could not inspect Firefox accessibility state")?;
+        let role = proxy
+            .get_role()
+            .await
+            .context("Could not read a Firefox UI element role")?;
+
+        let inside_toolbar = inside_toolbar || role == Role::ToolBar;
+        if inside_toolbar && matches!(role, Role::ComboBox | Role::Entry) {
+            let name = proxy
+                .name()
+                .await
+                .context("Could not read a Firefox toolbar input label")?;
+            if is_firefox_address_bar(role, &name) {
+                address_bar_found = true;
+                let destination = reference
+                    .name_as_str()
+                    .context("Firefox address bar has no accessibility bus name")?;
+                let text_proxy = TextProxy::builder(connection.connection())
+                    .destination(destination)?
+                    .path(reference.path_as_str())?
+                    .build()
+                    .await
+                    .context("Could not access Firefox address-bar text")?;
+                let character_count = text_proxy
+                    .character_count()
+                    .await
+                    .context("Could not count Firefox address-bar characters")?;
+                if character_count < 0 {
+                    bail!("Firefox reported a negative address-bar character count");
+                }
+                if character_count as usize <= MAX_NAVIGATION_TEXT_CHARS {
+                    let value = text_proxy
+                        .get_text(0, character_count)
+                        .await
+                        .context("Could not read Firefox address-bar text")?;
+                    if navigation_url_matches(expected_url, &value) {
+                        return Ok(NavigationVerification::Verified);
+                    }
+                }
+            }
+        }
+
+        if depth >= MAX_DEPTH || matches!(role, Role::DocumentWeb | Role::DocumentFrame) {
+            continue;
+        }
+        let child_count = proxy
+            .child_count()
+            .await
+            .context("Could not count Firefox UI element children")?
+            .max(0) as usize;
+        let child_limit = child_count.min(MAX_CHILDREN_PER_NODE);
+        let available = MAX_NODES.saturating_sub(inspected_nodes + pending.len());
+        for index in (0..child_limit.min(available)).rev() {
+            let child = proxy
+                .get_child_at_index(index as i32)
+                .await
+                .with_context(|| format!("Could not access Firefox UI child {index}"))?;
+            if !child.is_null() {
+                pending.push((child, depth + 1, inside_toolbar));
+            }
+        }
+    }
+
+    Ok(if address_bar_found {
+        NavigationVerification::Mismatch
+    } else {
+        NavigationVerification::AddressBarNotFound
+    })
 }
 
 async fn observe_inner(target: LaunchTarget) -> Result<Observation> {
@@ -512,13 +609,35 @@ fn bounded_name(name: &str) -> String {
     }
 }
 
+fn is_firefox_address_bar(role: Role, name: &str) -> bool {
+    if !matches!(role, Role::ComboBox | Role::Entry) || name.chars().count() > MAX_NAME_CHARS {
+        return false;
+    }
+
+    let name = name.trim().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "address bar"
+            | "location bar"
+            | "search or enter address"
+            | "search or enter url"
+            | "search with google or enter address"
+    )
+}
+
+fn navigation_url_matches(expected_url: &str, observed_text: &str) -> bool {
+    crate::desktop::normalize_navigation_url(observed_text.trim())
+        .is_ok_and(|normalized| normalized == expected_url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_name, parse_teaching_command, target_matches_name, TeachingCommand,
-        MAX_NAME_CHARS,
+        bounded_name, is_firefox_address_bar, navigation_url_matches, parse_teaching_command,
+        target_matches_name, TeachingCommand, MAX_NAME_CHARS,
     };
     use crate::desktop::LaunchTarget;
+    use atspi::Role;
 
     #[test]
     fn target_matching_is_limited_to_allow_listed_app_names() {
@@ -537,6 +656,37 @@ mod tests {
         assert!(bounded.ends_with("..."));
         assert_eq!(bounded_name(""), "(unnamed)");
         assert_eq!(bounded_name("Save"), "Save");
+    }
+
+    #[test]
+    fn address_bar_matching_requires_a_text_entry_role_and_address_label() {
+        assert!(is_firefox_address_bar(
+            Role::ComboBox,
+            "Search with Google or enter address"
+        ));
+        assert!(is_firefox_address_bar(Role::Entry, "Address bar"));
+        assert!(!is_firefox_address_bar(Role::Text, "Address bar"));
+        assert!(!is_firefox_address_bar(Role::ComboBox, "Search"));
+        assert!(!is_firefox_address_bar(
+            Role::Entry,
+            "Delivery address search"
+        ));
+    }
+
+    #[test]
+    fn navigation_verification_requires_an_exact_normalized_url_match() {
+        assert!(navigation_url_matches(
+            "https://example.com/path",
+            "https://example.com/path"
+        ));
+        assert!(!navigation_url_matches(
+            "https://example.com/path",
+            "https://example.com/other"
+        ));
+        assert!(!navigation_url_matches(
+            "https://example.com/path",
+            "Search the web"
+        ));
     }
 
     #[test]

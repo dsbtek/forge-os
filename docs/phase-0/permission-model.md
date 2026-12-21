@@ -11,7 +11,7 @@ Unknown capabilities and unavailable controls are denied. A denial must be visib
 | Scope | Meaning | Default |
 | --- | --- | --- |
 | `app.launch` | Launch an allow-listed desktop application | Ask before launch |
-| `ui.observe` | Read accessible state from the active, task-approved application | Ask before each observation |
+| `ui.observe` | Read bounded accessible state from the active, task-approved application | Ask before each observation; do not store or send the result |
 | `ui.activate` | Activate a specific observed control | Ask per task; sensitive actions still require confirmation |
 | `ui.type_text` | Enter user-provided or reviewed text in a specific control | Ask per task; never read clipboard implicitly |
 | `browser.navigate` | Open an explicitly supplied HTTP(S) URL in Firefox | Show the normalized URL and require confirmation for each navigation |
@@ -35,6 +35,8 @@ Approvals may be granted once for a task or for the duration of a clearly identi
 5. **Uncertain state:** stop and ask instead of guessing, retrying broadly, or changing the permission scope.
 
 The action category is determined by the runtime policy, not by model self-classification or skill-provided labels.
+
+Firefox navigation verification requires separate consent from navigation. It inspects a bounded accessibility tree, reads text-entry labels only within Firefox toolbars, stops at web-document roles, and reads text only from a recognized address bar. The value is not retained or sent; an exact match verifies the displayed address only, not page-load completion or site content.
 
 ## Teaching controls
 

@@ -10,6 +10,13 @@ pub enum LaunchTarget {
     Writer,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NavigationVerification {
+    Verified,
+    Mismatch,
+    AddressBarNotFound,
+}
+
 impl LaunchTarget {
     pub fn id(self) -> &'static str {
         match self {
@@ -52,7 +59,7 @@ pub fn normalize_navigation_url(raw_url: &str) -> Result<String> {
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::{launch, navigate, observe, record_teaching};
+pub use linux::{launch, navigate, observe, record_teaching, verify_navigation};
 
 #[cfg(not(target_os = "linux"))]
 pub fn launch(_target: LaunchTarget) -> Result<u32> {
@@ -62,6 +69,11 @@ pub fn launch(_target: LaunchTarget) -> Result<u32> {
 #[cfg(not(target_os = "linux"))]
 pub fn navigate(_url: &str) -> Result<u32> {
     bail!("Firefox navigation is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn verify_navigation(_expected_url: &str) -> Result<NavigationVerification> {
+    bail!("Firefox accessibility verification is currently supported only on Linux")
 }
 
 #[cfg(not(target_os = "linux"))]
