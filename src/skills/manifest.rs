@@ -165,15 +165,13 @@ impl SkillCapability {
     }
 }
 
+pub fn load_manifest_from_file(path: &Path) -> Result<SkillManifest> {
+    read_manifest_file(path)
+}
+
 pub fn validate_manifest_file(path: &Path) -> Result<(String, String, usize)> {
     let manifest = read_manifest_file(path)?;
     Ok((manifest.id, manifest.version, manifest.steps.len()))
-}
-
-pub fn validate_navigation_skill_file(path: &Path) -> Result<(String, String, Vec<String>)> {
-    let manifest = read_manifest_file(path)?;
-    validate_navigation_skill(&manifest)?;
-    Ok((manifest.id, manifest.version, manifest.preconditions))
 }
 
 pub(super) fn load_skill_file(path: &Path) -> Result<(SkillManifest, Vec<u8>)> {
@@ -216,6 +214,7 @@ fn parse_manifest(contents: &[u8]) -> Result<SkillManifest> {
     Ok(manifest)
 }
 
+#[cfg(test)]
 fn validate_navigation_skill(manifest: &SkillManifest) -> Result<()> {
     if manifest.platforms.len() != 1 || manifest.platforms[0] != "linux" {
         bail!("run-skill currently supports Linux manifests only");

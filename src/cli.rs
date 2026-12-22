@@ -112,11 +112,11 @@ pub async fn run() -> Result<()> {
             }
         },
         Command::RunSkill { path, url } => {
-            run_navigation_skill(&path, &url, None).await?;
+            run_manifest_skill(&path, Some(&url), None).await?;
         }
         Command::RunInstalledSkill { id, version, url } => {
             let path = skills::resolve_installed_skill(&id, &version)?;
-            run_navigation_skill(&path, &url, Some((&id, &version))).await?;
+            run_manifest_skill(&path, Some(&url), Some((&id, &version))).await?;
         }
         Command::RunTask { task, url } => {
             let docs = skills::load_active_skill_documents()?;
@@ -129,20 +129,12 @@ pub async fn run() -> Result<()> {
                     "Retrieved skill {}@{} (score: {:.2}).",
                     best.manifest.id, best.manifest.version, best.score
                 );
-                if skills::validate_navigation_skill_file(&best.path).is_ok() {
-                    run_navigation_skill(
-                        &best.path,
-                        &url,
-                        Some((&best.manifest.id, &best.manifest.version)),
-                    )
-                    .await?;
-                } else {
-                    anyhow::bail!(
-                        "Retrieved skill {}@{} is not yet executable by run-task (currently only single-step Firefox navigation skills execute directly; use `plan` to inspect its guided plan).",
-                        best.manifest.id,
-                        best.manifest.version
-                    );
-                }
+                run_manifest_skill(
+                    &best.path,
+                    Some(&url),
+                    Some((&best.manifest.id, &best.manifest.version)),
+                )
+                .await?;
             } else {
                 anyhow::bail!(
                     "No active installed skill matched this task. Install a relevant skill with `install-skill` or teach one with `teach`."
@@ -473,56 +465,92 @@ fn confirm_navigation(url: &str) -> Result<bool> {
     Ok(launch_confirmed(&response))
 }
 
-async fn run_navigation_skill(
+async fn run_manifest_skill(
     path: &Path,
-    raw_url: &str,
+    task_url: Option<&str>,
     expected_identity: Option<(&str, &str)>,
 ) -> Result<()> {
-    let mut trace = ExecutionTrace::new();
-    let (id, version, preconditions) = skills::validate_navigation_skill_file(path)?;
+    let manifest = skills::load_manifest_from_file(path)?;
     if expected_identity.is_some_and(|(expected_id, expected_version)| {
-        id != expected_id || version != expected_version
+        manifest.id != expected_id || manifest.version != expected_version
     }) {
         anyhow::bail!("Installed skill identity changed while it was being prepared to run");
     }
-    trace.record(
-        LifecycleStage::Accept,
-        StageStatus::Ok,
-        format!("Validated skill {id}@{version}"),
-    );
-    let url = desktop::normalize_navigation_url(raw_url)?;
-    let summary = format!("Run skill {id}@{version} to open {url} in Firefox");
-    if tool_config::authorize_tool(ToolId::BrowserNavigate, &summary, || {
-        confirm_skill_navigation(&id, &version, &preconditions, &url)
-    })? {
-        trace.record(
-            LifecycleStage::Authorize,
-            StageStatus::Ok,
-            format!("Authorized skill {id}@{version}"),
-        );
-        record_execution_result(
-            execute_navigation(&url, &mut trace).await,
-            |outcome| history::record_skill_run(&id, &version, outcome),
-            "Skill navigation completed, but local history could not be updated",
-            "Could not record the failed skill run in local history",
-        )?;
-        trace.record(
-            LifecycleStage::Report,
-            StageStatus::Ok,
-            format!("Completed skill {id}@{version}"),
-        );
-        trace.print_summary();
-    } else {
-        trace.record(
-            LifecycleStage::Authorize,
-            StageStatus::Denied,
-            format!("Cancelled skill {id}@{version}"),
-        );
-        trace.print_summary();
-        history::record_skill_run(&id, &version, SkillRunOutcome::Cancelled)?;
+    skills::runner::validate_executable_manifest(&manifest)?;
+
+    if !confirm_skill_preconditions(&manifest)? {
+        history::record_skill_run(&manifest.id, &manifest.version, SkillRunOutcome::Cancelled)?;
         println!("Skill run cancelled.");
+        return Ok(());
     }
-    Ok(())
+
+    let report = skills::runner::execute_skill(
+        &manifest,
+        task_url,
+        confirm_skill_step,
+        confirm_navigation_verification,
+    )
+    .await;
+
+    match report {
+        Ok(report) => {
+            report.trace.print_summary();
+            history::record_skill_run(&manifest.id, &manifest.version, report.outcome)
+                .context("Skill run completed, but local history could not be updated")?;
+            println!(
+                "Skill {}@{} finished with outcome {:?} ({}/{} steps).",
+                manifest.id,
+                manifest.version,
+                report.outcome,
+                report.completed_steps,
+                report.total_steps
+            );
+            Ok(())
+        }
+        Err(run_error) => {
+            if let Err(history_error) =
+                history::record_skill_run(&manifest.id, &manifest.version, SkillRunOutcome::Failed)
+            {
+                return Err(run_error).context(format!(
+                    "Could not record the failed skill run in local history: {history_error:#}"
+                ));
+            }
+            Err(run_error)
+        }
+    }
+}
+
+fn confirm_skill_preconditions(manifest: &skills::manifest::SkillManifest) -> Result<bool> {
+    eprintln!(
+        "Validated skill {}@{} ({} step(s))",
+        manifest.id,
+        manifest.version,
+        manifest.steps.len()
+    );
+    eprintln!(
+        "Declared preconditions: {}",
+        serde_json::to_string(&manifest.preconditions)?
+    );
+    eprint!("Confirm the declared preconditions are met and begin execution? [y/N] ");
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(launch_confirmed(&response))
+}
+
+fn confirm_skill_step(step: &skills::manifest::SkillStep, summary: &str) -> Result<bool> {
+    eprint!(
+        "Authorize step '{}' ({}): {}? [y/N] ",
+        step.id,
+        step.operation.as_str(),
+        summary
+    );
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(launch_confirmed(&response))
 }
 
 fn record_execution_result(
@@ -541,28 +569,6 @@ fn record_execution_result(
             Err(run_error)
         }
     }
-}
-
-fn confirm_skill_navigation(
-    id: &str,
-    version: &str,
-    preconditions: &[String],
-    url: &str,
-) -> Result<bool> {
-    eprintln!("Validated skill {id}@{version}");
-    eprintln!("Plan: open the supplied URL in a new Firefox window, then offer separate URL-bar verification.");
-    eprintln!(
-        "Declared preconditions: {}",
-        serde_json::to_string(preconditions)?
-    );
-    eprint!(
-        "Confirm the declared preconditions are met. Opening {url} may contact a site, follow redirects, or initiate a download according to Firefox settings. ForgeOS will not enter data or submit forms. Continue? [y/N] "
-    );
-    io::stderr().flush()?;
-
-    let mut response = String::new();
-    io::stdin().read_line(&mut response)?;
-    Ok(launch_confirmed(&response))
 }
 
 async fn execute_navigation(url: &str, trace: &mut ExecutionTrace) -> Result<SkillRunOutcome> {

@@ -8,6 +8,7 @@ mod policy;
 mod skills;
 mod storage;
 mod trace;
+mod verification;
 
 use anyhow::Result;
 

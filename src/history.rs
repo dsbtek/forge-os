@@ -19,6 +19,8 @@ const MAX_HISTORY_FILE_BYTES: usize = 128 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum SkillRunOutcome {
     Cancelled,
+    Succeeded,
+    PartiallySucceeded,
     NavigationSpawned,
     UrlVerified,
     UrlMismatch,

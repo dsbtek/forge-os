@@ -1,0 +1,140 @@
+use std::{fs, path::Path};
+
+use anyhow::{bail, Context, Result};
+
+use crate::{
+    desktop::{self, NavigationVerification},
+    policy::tool_config::{self, ToolId},
+    skills::manifest::{SkillVerification, VerificationCondition},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckStatus {
+    Verified,
+    Failed,
+    Skipped,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckOutcome {
+    pub id: String,
+    pub status: CheckStatus,
+    pub detail: String,
+}
+
+/// Run a single declared verification check with appropriate policy authorization.
+pub async fn run_check<F>(
+    verification: &SkillVerification,
+    task_url: Option<&str>,
+    confirm_url_fn: F,
+) -> Result<CheckOutcome>
+where
+    F: FnOnce(&str) -> Result<bool>,
+{
+    match verification.condition {
+        VerificationCondition::UrlExactMatches => {
+            let expected_url = task_url.context("url_exact_matches requires a task URL")?;
+            let summary = format!("Verify Firefox address bar matches {expected_url}");
+            let authorized =
+                tool_config::authorize_tool(ToolId::UiObserve, &summary, || {
+                    confirm_url_fn(expected_url)
+                })?;
+            if !authorized {
+                return Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Skipped,
+                    detail: "Address-bar verification declined by user".to_owned(),
+                });
+            }
+            match desktop::verify_navigation(expected_url).await? {
+                NavigationVerification::Verified => Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Verified,
+                    detail: "Firefox address bar exactly matches requested URL".to_owned(),
+                }),
+                NavigationVerification::Mismatch => Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Failed,
+                    detail: "Firefox address bar did not match requested URL".to_owned(),
+                }),
+                NavigationVerification::AddressBarNotFound => Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Failed,
+                    detail: "Firefox accessible address bar could not be identified".to_owned(),
+                }),
+            }
+        }
+        VerificationCondition::FileExists => {
+            let path = verification
+                .parameters
+                .get("path")
+                .and_then(|v| v.as_str())
+                .context("file_exists verification requires a 'path' string parameter")?;
+            verify_regular_file_exists(&verification.id, Path::new(path))
+        }
+        VerificationCondition::WindowTitleMatches
+        | VerificationCondition::UrlOriginMatches
+        | VerificationCondition::DocumentTextContains => {
+            bail!(
+                "Verification condition {:?} is not implemented by the current runtime",
+                verification.condition
+            );
+        }
+    }
+}
+
+fn verify_regular_file_exists(id: &str, path: &Path) -> Result<CheckOutcome> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Ok(CheckOutcome {
+            id: id.to_owned(),
+            status: CheckStatus::Failed,
+            detail: "Target path is a symlink rather than a regular file".to_owned(),
+        }),
+        Ok(meta) if meta.is_file() => Ok(CheckOutcome {
+            id: id.to_owned(),
+            status: CheckStatus::Verified,
+            detail: format!("Verified regular file exists: {}", path.display()),
+        }),
+        Ok(_) => Ok(CheckOutcome {
+            id: id.to_owned(),
+            status: CheckStatus::Failed,
+            detail: "Target path exists but is not a regular file".to_owned(),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(CheckOutcome {
+            id: id.to_owned(),
+            status: CheckStatus::Failed,
+            detail: format!("Expected file does not exist: {}", path.display()),
+        }),
+        Err(err) => Err(err).with_context(|| format!("Could not inspect {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use serde_json::Map;
+
+    use super::{verify_regular_file_exists, CheckStatus};
+
+    #[test]
+    fn file_exists_verifies_regular_files_and_rejects_missing() {
+        let dir = std::env::temp_dir().join(format!("forgeos-verify-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("output.txt");
+        fs::write(&file, b"ok").unwrap();
+
+        let ok = verify_regular_file_exists("check-1", &file).unwrap();
+        assert_eq!(ok.status, CheckStatus::Verified);
+
+        let missing = verify_regular_file_exists("check-2", &dir.join("missing.txt")).unwrap();
+        assert_eq!(missing.status, CheckStatus::Failed);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn empty_map_type_check() {
+        let _ = Map::new();
+    }
+}
