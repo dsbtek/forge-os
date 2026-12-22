@@ -178,3 +178,35 @@ fn eval_policy_defaults_and_history_retention() {
 
     fs::remove_dir_all(xdg).unwrap();
 }
+
+#[test]
+fn eval_voice_and_mcp_registration_and_policy() {
+    let xdg = isolated_xdg_dir();
+
+    let voice_out = run_cli(&xdg, &["voice", "status"]);
+    assert!(voice_out.status.success());
+    let v_json: Value = serde_json::from_slice(&voice_out.stdout).unwrap();
+    assert_eq!(v_json["stt_enabled"], false);
+    assert_eq!(v_json["tts_enabled"], false);
+    assert_eq!(v_json["retain_raw_audio"], false);
+
+    assert!(run_cli(&xdg, &["voice", "enable-tts"]).status.success());
+
+    assert!(run_cli(
+        &xdg,
+        &["mcp", "add-stdio", "slack", "npx", "-y", "@modelcontextprotocol/server-slack"]
+    )
+    .status
+    .success());
+    let list_out = run_cli(&xdg, &["mcp", "list"]);
+    assert!(list_out.status.success());
+    let servers: Vec<Value> = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0]["name"], "slack");
+
+    assert!(run_cli(&xdg, &["mcp", "remove", "slack"]).status.success());
+    let policy_out = run_cli(&xdg, &["policy", "status"]);
+    assert!(String::from_utf8_lossy(&policy_out.stdout).contains("mcp.call"));
+
+    fs::remove_dir_all(xdg).unwrap();
+}

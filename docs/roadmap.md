@@ -115,12 +115,14 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Test accessibility, localization, scaling, latency, and application-version differences.
 - Publish compatibility metadata and clearly communicate unsupported workflows.
 - Add optional voice-to-text (STT) task input and text-to-voice (TTS) spoken responses so users can either speak to the agent or type, with explicit microphone permission, a visible listening/speaking state, user-controlled stop, local-first processing, and no raw-audio retention by default.
+- Add policy-gated connections to external MCP (Model Context Protocol) servers (e.g., Slack, GitHub, or local tools) over `stdio` or HTTP(S), with explicit server registration, tool discovery, and per-tool approval policy (`mcp.call`).
 
 **Exit criteria**
 
 - Each supported platform/application combination has its own execution and verification coverage.
 - A skill is offered only where its declared requirements and permissions are satisfied.
 - Voice-to-text input and text-to-voice output can be enabled or disabled independently of desktop action permissions.
+- External MCP tool calls are governed by `tool-policy.json` (`disabled`, `ask`, or `auto`) and treat external server responses as untrusted data.
 
 ## Phase 7 — Optional shared learning and distribution
 

@@ -64,6 +64,16 @@ pub enum Command {
         #[command(subcommand)]
         action: PolicyCommand,
     },
+    /// Configure optional voice-to-text (STT) and text-to-voice (TTS) settings
+    Voice {
+        #[command(subcommand)]
+        action: VoiceCommand,
+    },
+    /// Register and invoke external MCP servers (e.g. Slack) under tool policy
+    Mcp {
+        #[command(subcommand)]
+        action: McpCommand,
+    },
     /// Run a validated single-step Firefox navigation skill
     RunSkill {
         /// Path to a JSON skill manifest
@@ -172,6 +182,63 @@ pub enum PolicyCommand {
     },
     /// Reset all tool approval modes to safe defaults
     Reset,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum VoiceCommand {
+    /// Show current voice-to-text (STT) and text-to-voice (TTS) status
+    Status,
+    /// Enable voice-to-text input (requires microphone consent)
+    EnableStt,
+    /// Disable voice-to-text input
+    DisableStt,
+    /// Enable text-to-voice spoken responses
+    EnableTts,
+    /// Disable text-to-voice spoken responses
+    DisableTts,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum McpCommand {
+    /// List registered external MCP servers
+    List,
+    /// Register a stdio-based external MCP server (e.g. npx @modelcontextprotocol/server-slack)
+    AddStdio {
+        /// Unique server name (e.g. slack)
+        name: String,
+        /// Executable command to launch the MCP server
+        command: String,
+        /// Arguments passed to the MCP server command
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Register an HTTP(S)-based external MCP server
+    AddHttp {
+        /// Unique server name
+        name: String,
+        /// HTTP (loopback) or HTTPS endpoint URL
+        url: String,
+    },
+    /// Remove a registered MCP server
+    Remove {
+        /// Registered server name
+        name: String,
+    },
+    /// Connect to a registered MCP server and list its available tools
+    Tools {
+        /// Registered server name
+        name: String,
+    },
+    /// Invoke a tool on a registered MCP server (governed by mcp.call policy)
+    Call {
+        /// Registered server name
+        server: String,
+        /// Tool name exposed by the MCP server
+        tool: String,
+        /// JSON object of tool arguments
+        #[arg(default_value = "{}")]
+        args: String,
+    },
 }
 
 pub struct Settings {

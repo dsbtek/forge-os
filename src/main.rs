@@ -2,6 +2,7 @@ mod cli;
 mod config;
 mod desktop;
 mod history;
+mod mcp;
 mod model;
 mod planning;
 mod policy;
@@ -9,6 +10,7 @@ mod skills;
 mod storage;
 mod trace;
 mod verification;
+mod voice;
 
 use anyhow::Result;
 

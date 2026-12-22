@@ -49,10 +49,13 @@ pub enum ToolId {
     #[value(name = "workspace.write")]
     #[serde(rename = "workspace.write")]
     WorkspaceWrite,
+    #[value(name = "mcp.call")]
+    #[serde(rename = "mcp.call")]
+    McpCall,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 10] = [
+    pub const ALL: [ToolId; 11] = [
         Self::AppLaunch,
         Self::UiObserve,
         Self::UiActivate,
@@ -63,6 +66,7 @@ impl ToolId {
         Self::WebSearch,
         Self::WorkspaceRead,
         Self::WorkspaceWrite,
+        Self::McpCall,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -77,12 +81,15 @@ impl ToolId {
             Self::WebSearch => "web.search",
             Self::WorkspaceRead => "workspace.read",
             Self::WorkspaceWrite => "workspace.write",
+            Self::McpCall => "mcp.call",
         }
     }
 
     pub fn default_mode(self) -> ToolApprovalMode {
         match self {
-            Self::AppLaunch | Self::UiObserve | Self::BrowserNavigate => ToolApprovalMode::Ask,
+            Self::AppLaunch | Self::UiObserve | Self::BrowserNavigate | Self::McpCall => {
+                ToolApprovalMode::Ask
+            }
             Self::UiActivate
             | Self::UiTypeText
             | Self::DocumentCreate

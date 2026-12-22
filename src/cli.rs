@@ -7,9 +7,10 @@ use std::{
 };
 
 use crate::{
-    config::{Cli, Command, DraftsCommand, HistoryCommand, PolicyCommand, Settings},
+    config::{Cli, Command, DraftsCommand, HistoryCommand, McpCommand, PolicyCommand, Settings, VoiceCommand},
     desktop::{self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent},
     history::{self, SkillRunOutcome},
+    mcp,
     model::ModelClient,
     planning::Plan,
     policy::{
@@ -19,6 +20,7 @@ use crate::{
     },
     skills::{self, catalog},
     trace::{ExecutionTrace, LifecycleStage, StageStatus},
+    voice,
 };
 
 pub async fn run() -> Result<()> {
@@ -109,6 +111,106 @@ pub async fn run() -> Result<()> {
             PolicyCommand::Reset => {
                 tool_config::reset()?;
                 println!("Reset all tool policies to safe defaults.");
+            }
+        },
+        Command::Voice { action } => match action {
+            VoiceCommand::Status => {
+                println!("{}", serde_json::to_string_pretty(&voice::status()?)?);
+            }
+            VoiceCommand::EnableStt => {
+                if confirm_voice_stt()? {
+                    let cfg = voice::set_stt_enabled(true)?;
+                    println!("{}", serde_json::to_string_pretty(&cfg)?);
+                } else {
+                    println!("Voice-to-text (STT) activation cancelled.");
+                }
+            }
+            VoiceCommand::DisableStt => {
+                let cfg = voice::set_stt_enabled(false)?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            }
+            VoiceCommand::EnableTts => {
+                let cfg = voice::set_tts_enabled(true)?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            }
+            VoiceCommand::DisableTts => {
+                let cfg = voice::set_tts_enabled(false)?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            }
+        },
+        Command::Mcp { action } => match action {
+            McpCommand::List => {
+                println!("{}", serde_json::to_string_pretty(&mcp::list_servers()?)?);
+            }
+            McpCommand::AddStdio { name, command, args } => {
+                let entry = mcp::add_stdio_server(&name, &command, args)?;
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            }
+            McpCommand::AddHttp { name, url } => {
+                let entry = mcp::add_http_server(&name, &url)?;
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            }
+            McpCommand::Remove { name } => {
+                if mcp::remove_server(&name)? {
+                    println!("Removed MCP server '{name}'.");
+                } else {
+                    println!("No MCP server named '{name}' was registered.");
+                }
+            }
+            McpCommand::Tools { name } => {
+                let server = mcp::get_server(&name)?;
+                let tools = mcp::list_tools(&server).await?;
+                println!("{}", serde_json::to_string_pretty(&tools)?);
+            }
+            McpCommand::Call { server, tool, args } => {
+                let mut trace = ExecutionTrace::new();
+                let server_cfg = mcp::get_server(&server)?;
+                let parsed_args: serde_json::Value =
+                    serde_json::from_str(&args).context("MCP --args must be valid JSON")?;
+                trace.record(
+                    LifecycleStage::Accept,
+                    StageStatus::Ok,
+                    format!("Prepared MCP call {server}.{tool}"),
+                );
+                let summary = format!("Call external MCP tool '{tool}' on server '{server}'");
+                if tool_config::authorize_tool(ToolId::McpCall, &summary, || {
+                    confirm_mcp_call(&server, &tool, &parsed_args)
+                })? {
+                    trace.record(
+                        LifecycleStage::Authorize,
+                        StageStatus::Ok,
+                        format!("Authorized MCP call {server}.{tool}"),
+                    );
+                    let result = mcp::call_tool(&server_cfg, &tool, parsed_args).await?;
+                    trace.record(
+                        LifecycleStage::Execute,
+                        StageStatus::Ok,
+                        format!("Received response from MCP server '{server}'"),
+                    );
+                    trace.record(
+                        LifecycleStage::Report,
+                        StageStatus::Ok,
+                        "Returned untrusted external MCP response",
+                    );
+                    trace.print_summary();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "server": server,
+                            "tool": tool,
+                            "trust": "untrusted_external_data",
+                            "result": result
+                        }))?
+                    );
+                } else {
+                    trace.record(
+                        LifecycleStage::Authorize,
+                        StageStatus::Denied,
+                        "MCP call cancelled by user",
+                    );
+                    trace.print_summary();
+                    println!("MCP call cancelled.");
+                }
             }
         },
         Command::RunSkill { path, url } => {
@@ -658,6 +760,26 @@ async fn execute_navigation(url: &str, trace: &mut ExecutionTrace) -> Result<Ski
         );
         Ok(SkillRunOutcome::VerificationDeclined)
     }
+}
+
+fn confirm_voice_stt() -> Result<bool> {
+    eprint!("Enable voice-to-text (STT) input? Raw audio is not retained by default. [y/N] ");
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(launch_confirmed(&response))
+}
+
+fn confirm_mcp_call(server: &str, tool: &str, args: &serde_json::Value) -> Result<bool> {
+    eprint!(
+        "Call external MCP tool '{tool}' on server '{server}' with args {args}? External MCP responses are treated as untrusted data. [y/N] "
+    );
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(launch_confirmed(&response))
 }
 
 fn confirm_auto_policy(tool: ToolId) -> Result<bool> {
