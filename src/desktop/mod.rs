@@ -153,7 +153,7 @@ pub struct ObservedNode {
     pub name: String,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct SemanticEvent {
     pub kind: String,
     pub role: String,

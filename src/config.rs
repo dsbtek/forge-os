@@ -112,10 +112,31 @@ pub enum Command {
         #[arg(value_enum)]
         application: crate::desktop::LaunchTarget,
     },
+    /// Inspect or delete saved non-executable teaching drafts
+    Drafts {
+        #[command(subcommand)]
+        action: DraftsCommand,
+    },
     /// Ask the model for a structured plan without executing actions
     Plan {
         /// The computer task to plan
         task: String,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum DraftsCommand {
+    /// List saved non-executable teaching drafts
+    List,
+    /// Show the contents of a saved teaching draft
+    Show {
+        /// Draft filename inside the teaching-drafts directory
+        filename: String,
+    },
+    /// Delete a saved teaching draft after confirmation
+    Delete {
+        /// Draft filename inside the teaching-drafts directory
+        filename: String,
     },
 }
 

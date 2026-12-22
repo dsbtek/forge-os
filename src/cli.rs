@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    config::{Cli, Command, HistoryCommand, PolicyCommand, Settings},
+    config::{Cli, Command, DraftsCommand, HistoryCommand, PolicyCommand, Settings},
     desktop::{self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent},
     history::{self, SkillRunOutcome},
     model::ModelClient,
@@ -327,7 +327,10 @@ pub async fn run() -> Result<()> {
             }
         }
         Command::Teach { application } => {
-            if confirm_teaching(application)? {
+            let summary = format!("Record teaching trace in {}", application.display_name());
+            if tool_config::authorize_tool(ToolId::UiObserve, &summary, || {
+                confirm_teaching(application)
+            })? {
                 if let Some(events) = desktop::record_teaching(application).await? {
                     if events.is_empty() {
                         println!("No supported semantic events were captured; nothing was saved.");
@@ -339,6 +342,28 @@ pub async fn run() -> Result<()> {
                 println!("Teaching cancelled.");
             }
         }
+        Command::Drafts { action } => match action {
+            DraftsCommand::List => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&skills::list_teaching_drafts()?)?
+                );
+            }
+            DraftsCommand::Show { filename } => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&skills::read_teaching_draft(&filename)?)?
+                );
+            }
+            DraftsCommand::Delete { filename } => {
+                if confirm_draft_delete(&filename)? {
+                    skills::delete_teaching_draft(&filename)?;
+                    println!("Deleted teaching draft '{filename}'.");
+                } else {
+                    println!("Draft deletion cancelled.");
+                }
+            }
+        },
         Command::Plan { task } => {
             if task.trim().is_empty() {
                 anyhow::bail!("Task must not be empty");
@@ -612,6 +637,15 @@ fn confirm_auto_policy(tool: ToolId) -> Result<bool> {
         "Enable automatic execution (no human-in-the-loop prompt) for tool '{}'? [y/N] ",
         tool.as_str()
     );
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(launch_confirmed(&response))
+}
+
+fn confirm_draft_delete(filename: &str) -> Result<bool> {
+    eprint!("Delete teaching draft '{filename}'? This cannot be undone. [y/N] ");
     io::stderr().flush()?;
 
     let mut response = String::new();

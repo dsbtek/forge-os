@@ -11,4 +11,7 @@ pub use registry::{
     resolve_installed_skill, rollback_skill_version,
 };
 pub use retriever::{retrieve_skills, RetrievedSkill};
-pub use teaching::{new_teaching_draft, save_teaching_draft, validate_draft_name, TeachingDraft};
+pub use teaching::{
+    delete_teaching_draft, list_teaching_drafts, new_teaching_draft, read_teaching_draft,
+    save_teaching_draft, validate_draft_name, TeachingDraft,
+};
