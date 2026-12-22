@@ -69,7 +69,8 @@ The current teaching recorder saves a separate `reference_trace` draft, not a Ve
 | `version` | Immutable semantic version |
 | `name`, `description` | Human-readable purpose |
 | `platforms` | Declared supported platform(s) |
-| `applications` | Allow-listed application identifiers |
+| `applications` | Allow-listed application or tool scope identifiers (`firefox`, `libreoffice-writer`, `workspace`, `web`; optional for pure tool skills) |
+| `domain`, `tags`, `guidance` | Optional retrieval metadata and bounded non-executable instructions used for dynamic skill retrieval |
 | `preconditions` | Conditions that must hold before execution |
 | `capabilities` | Minimal required grants from the supported capability set |
 | `steps` | Ordered, bounded operations from the supported operation set |
@@ -87,6 +88,9 @@ The current teaching recorder saves a separate `reference_trace` draft, not a Ve
 | `browser.navigate` | `browser.navigate` | URL must be user-provided or reviewed; no implicit submission |
 | `document.create` | `document.create` | User-approved output path; no overwrite |
 | `document.edit` | `document.edit` | User-selected document; changes require task approval |
+| `web.search` | `web.search` | Read-only public search; results treated as untrusted evidence |
+| `workspace.read` | `workspace.read` | Read files scoped to the active workspace only |
+| `workspace.write` | `workspace.write` | Write workspace files only after diff review or explicit `auto` policy |
 | `task.verify` | `ui.observe` | Verify an explicit condition, not model confidence |
 
 Shell commands, arbitrary scripts, credential access, deletion, and automatic form submission are not valid Version 1 operations.
@@ -128,15 +132,16 @@ cargo run -- install-skill ./my-skill.json
 cargo run -- activate-skill browser.open-url 1.0.0
 cargo run -- rollback-skill browser.open-url
 cargo run -- list-installed-skills
+cargo run -- retrieve-skills "Open Firefox"
 cargo run -- run-installed-skill browser.open-url 1.0.0 "https://example.com"
 cargo run -- run-task "Open Firefox" "https://example.com"
 ```
 
-The registry is stored under `$XDG_DATA_HOME/forgeos/skills` (or `$HOME/.local/share/forgeos/skills` when `XDG_DATA_HOME` is unset), with a private directory and files. Installing an existing ID/version fails instead of replacing it. The list operation revalidates every JSON manifest in the registry; invalid entries are reported as errors. Installation and exact-version lookup do not perform natural-language matching.
+The registry is stored under `$XDG_DATA_HOME/forgeos/skills` (or `$HOME/.local/share/forgeos/skills` when `XDG_DATA_HOME` is unset), with a private directory and files. Installing an existing ID/version fails instead of replacing it. Any schema-valid V1 skill (including web-browsing, coding, or desktop workflows) can be installed and listed; invalid entries are reported as errors.
 
 The first installed version of a skill becomes active by default. Additional versions are installed without replacing the active one. Use `activate-skill` to select an installed version and `rollback-skill` to swap back to the previously active version; exact-version runs remain available with `run-installed-skill`.
 
-`run-task` is a narrow, deterministic matcher: it recognizes only tasks containing a Firefox/browser target and an explicit open/navigate/visit/browse verb, and requires the HTTP(S) URL separately. It selects only the active version and stops rather than guessing when no active match or multiple active skills match. It does not use the model or match other operations. The selected action still needs explicit confirmation, and verification remains separately consented.
+`retrieve-skills` and `run-task` use dynamic hybrid retrieval (`all-minilm-l6-v2` embeddings combined with a deterministic BM25/keyword fallback when offline) over active installed skills instead of hardcoded keyword matching. `run-task` currently executes only single-step Firefox navigation skills and rejects other retrieved skill types until their adapters are implemented; `plan` injects retrieved skill guidance into the planning prompt while keeping model output untrusted.
 
 The current validator enforces the schema's structural limits, allow-listed Linux applications, declared capabilities, operation/application compatibility, and the task-provided URL reference for navigation skills. It rejects symlink manifest files and files larger than 64 KiB. It does not convert teaching traces. The separate `run-skill` command supports only the single-step Firefox navigation shape below; it does not execute other Version 1 operations.
 

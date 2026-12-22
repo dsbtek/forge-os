@@ -144,7 +144,7 @@ fn contains_http_url(task: &str) -> bool {
 fn is_placeholder(value: &str) -> bool {
     let normalized = value
         .trim()
-        .trim_end_matches(|character| matches!(character, '.' | '!' | '?'))
+        .trim_end_matches(['.', '!', '?'])
         .to_ascii_lowercase();
     matches!(
         normalized.as_str(),

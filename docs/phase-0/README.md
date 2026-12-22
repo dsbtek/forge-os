@@ -5,11 +5,12 @@ Phase 0 defines the product and security boundary for desktop capabilities. The 
 ## Decisions
 
 - **Initial platform profile:** x86-64 Linux, with Ubuntu 24.04 LTS and GNOME on Wayland as the first validation target.
-- **Initial applications:** Firefox and LibreOffice Writer.
+- **Initial applications:** Firefox and LibreOffice Writer, plus policy-gated `workspace` and `web` tool scopes.
 - **Automation preference:** application interfaces and Linux accessibility APIs (AT-SPI2) before image-based or coordinate-driven interaction.
+- **Tool authorization:** user-configurable per-tool policy (`disabled`, `ask`, `auto`) stored locally in `tool-policy.json`, defaulting to `ask` or `disabled`.
 - **Learning mode:** explicit, visible, user-started teaching only. No background monitoring.
 - **Data boundary:** local-only by default; no cloud contribution in the initial product.
-- **Skills:** versioned JSON manifests, validated against [skill-v1.schema.json](./skill-v1.schema.json).
+- **Skills:** versioned JSON manifests with optional retrieval metadata (`domain`, `tags`, `guidance`), validated against [skill-v1.schema.json](./skill-v1.schema.json) and retrieved dynamically per task.
 
 These are the initial support targets, not a claim that the current prototype already supports them. Other Linux distributions, desktop environments, applications, and packaging formats remain unsupported until tested.
 

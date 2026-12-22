@@ -7,8 +7,8 @@
 | Operating system | x86-64 Linux | Initial target |
 | Distribution | Ubuntu 24.04 LTS | Reference validation environment |
 | Desktop | GNOME on Wayland | Reference session |
-| Applications | Firefox and LibreOffice Writer | Initial application allowlist |
-| Inference | Local OpenAI-compatible `llama.cpp` server | Required for local model-backed planning |
+| Applications | Firefox and LibreOffice Writer (`workspace` and `web` scopes for tool-policy skills) | Initial application and tool allowlist |
+| Inference | Local OpenAI-compatible `llama.cpp` server | Required for local model-backed planning and `all-minilm-l6-v2` embeddings |
 | Network | Local operation; network access only when a specific app task requires it | No cloud learning in the MVP |
 
 This is a deliberately narrow validation profile. It does not imply compatibility with every Linux distribution, desktop environment, display server, app packaging format, or application version. Add support only after platform-specific launch, observation, action, and verification tests pass.

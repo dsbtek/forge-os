@@ -87,7 +87,7 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
 }
 
 fn set_enabled_at(path: &Path, enabled: bool) -> Result<()> {
-    let mut store = load_store(&path)?;
+    let mut store = load_store(path)?;
     store.enabled = enabled;
     save_store(path, &store)
 }
@@ -98,7 +98,7 @@ pub fn clear() -> Result<usize> {
 }
 
 fn clear_at(path: &Path) -> Result<usize> {
-    let mut store = load_store(&path)?;
+    let mut store = load_store(path)?;
     let removed = store.entries.len();
     store.entries.clear();
     save_store(path, &store)?;
@@ -137,6 +137,7 @@ pub fn record_direct_navigation(outcome: SkillRunOutcome) -> Result<()> {
     )
 }
 
+#[cfg(test)]
 fn record_skill_run_at(
     path: &Path,
     skill_id: &str,

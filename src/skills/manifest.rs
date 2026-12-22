@@ -601,4 +601,41 @@ mod tests {
         let contents = vec![b' '; 64 * 1024 + 1];
         assert!(parse_manifest(&contents).is_err());
     }
+
+    #[test]
+    fn accepts_domain_coding_and_web_skills_with_retrieval_metadata() {
+        let coding_manifest = json!({
+            "format_version": 1,
+            "id": "coding.rust-refactor",
+            "version": "1.0.0",
+            "name": "Refactor Rust code",
+            "description": "Read and update Rust modules in the workspace.",
+            "domain": "coding",
+            "tags": ["rust", "coding", "refactor"],
+            "guidance": "Inspect existing tests before editing code.",
+            "platforms": ["linux"],
+            "applications": [],
+            "preconditions": ["Workspace is open."],
+            "capabilities": ["workspace.read", "workspace.write"],
+            "steps": [{
+                "id": "read-src",
+                "operation": "workspace.read",
+                "parameters": {},
+                "max_retries": 0
+            }],
+            "verification": [{
+                "id": "file-present",
+                "condition": "file_exists",
+                "parameters": {}
+            }],
+            "limitations": ["Scoped to active workspace."]
+        });
+        let parsed = parse_manifest(&serde_json::to_vec(&coding_manifest).unwrap()).unwrap();
+        assert_eq!(parsed.domain.as_deref(), Some("coding"));
+        assert_eq!(parsed.tags, vec!["rust", "coding", "refactor"]);
+
+        let mut bad_guidance = coding_manifest.clone();
+        bad_guidance["guidance"] = json!("x".repeat(4001));
+        assert!(parse_manifest(&serde_json::to_vec(&bad_guidance).unwrap()).is_err());
+    }
 }

@@ -17,6 +17,9 @@ Unknown capabilities and unavailable controls are denied. A denial must be visib
 | `browser.navigate` | Open an explicitly supplied HTTP(S) URL in Firefox | Show the normalized URL and require confirmation for each navigation |
 | `document.create` | Create a new Writer document at a user-approved location | Ask per task |
 | `document.edit` | Edit a user-selected document | Ask per task |
+| `web.search` | Read-only public web search | Disabled by default (configurable via `tool-policy.json`) |
+| `workspace.read` | Read files scoped to the active workspace | Disabled by default (configurable via `tool-policy.json`) |
+| `workspace.write` | Write or update files in the active workspace | Disabled by default (configurable via `tool-policy.json`) |
 | `document.overwrite` | Replace existing document contents | Fresh confirmation for each operation |
 | `file.delete` | Delete a file or document | Denied in the initial profile |
 | `shell.execute` | Run an operating-system command | Denied in the initial profile |
@@ -24,7 +27,7 @@ Unknown capabilities and unavailable controls are denied. A denial must be visib
 | `screen.capture` | Capture pixels from the desktop | Denied by default; not required for Phase 0 |
 | `network.upload` | Send local data to a remote destination | Denied unless explicitly approved for a specific user task |
 
-Approvals may be granted once for a task or for the duration of a clearly identified session. Persisted grants are out of scope for the initial implementation. A skill can declare required capabilities but cannot grant them.
+Approvals may be granted once for a task or configured per tool in `$XDG_DATA_HOME/forgeos/tool-policy.json` (`disabled`, `ask` for human-in-the-loop, or `auto` when explicitly toggled by the user via `forgeos policy set`). Defaults remain `ask` or `disabled`; `auto` is never enabled by default. A skill can declare required capabilities or retrieve domain guidance, but it cannot grant or broaden permissions.
 
 ## Risk and approval rules
 
