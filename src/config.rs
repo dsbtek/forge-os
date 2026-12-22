@@ -152,6 +152,11 @@ pub enum HistoryCommand {
     Disable,
     /// Delete all saved history entries
     Clear,
+    /// Set optional age-based retention in days (or 'none' to disable)
+    Retention {
+        /// Retention window in days (e.g. 30) or 'none'
+        days: String,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]

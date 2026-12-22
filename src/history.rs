@@ -53,6 +53,8 @@ pub struct HistoryEntry {
 struct HistoryStore {
     format_version: u32,
     enabled: bool,
+    #[serde(default)]
+    retention_days: Option<u32>,
     entries: Vec<HistoryEntry>,
 }
 
@@ -61,18 +63,20 @@ impl Default for HistoryStore {
         Self {
             format_version: HISTORY_FORMAT_VERSION,
             enabled: false,
+            retention_days: None,
             entries: Vec::new(),
         }
     }
 }
 
-pub fn status() -> Result<(bool, usize)> {
+pub fn status() -> Result<(bool, usize, Option<u32>)> {
     status_at(&history_path()?)
 }
 
-fn status_at(path: &Path) -> Result<(bool, usize)> {
-    let store = load_store(path)?;
-    Ok((store.enabled, store.entries.len()))
+fn status_at(path: &Path) -> Result<(bool, usize, Option<u32>)> {
+    let mut store = load_store(path)?;
+    prune_expired(&mut store, current_timestamp()?);
+    Ok((store.enabled, store.entries.len(), store.retention_days))
 }
 
 pub fn entries() -> Result<Vec<HistoryEntry>> {
@@ -80,7 +84,9 @@ pub fn entries() -> Result<Vec<HistoryEntry>> {
 }
 
 fn entries_at(path: &Path) -> Result<Vec<HistoryEntry>> {
-    Ok(load_store(path)?.entries)
+    let mut store = load_store(path)?;
+    prune_expired(&mut store, current_timestamp()?);
+    Ok(store.entries)
 }
 
 pub fn set_enabled(enabled: bool) -> Result<()> {
@@ -92,6 +98,30 @@ fn set_enabled_at(path: &Path, enabled: bool) -> Result<()> {
     let mut store = load_store(path)?;
     store.enabled = enabled;
     save_store(path, &store)
+}
+
+pub fn set_retention_days(days: Option<u32>) -> Result<()> {
+    let path = history_path()?;
+    set_retention_days_at(&path, days)
+}
+
+fn set_retention_days_at(path: &Path, days: Option<u32>) -> Result<()> {
+    if days == Some(0) {
+        bail!("Retention days must be at least 1, or 'none' to disable age pruning");
+    }
+    let mut store = load_store(path)?;
+    store.retention_days = days;
+    prune_expired(&mut store, current_timestamp()?);
+    save_store(path, &store)
+}
+
+fn prune_expired(store: &mut HistoryStore, now_unix_seconds: u64) {
+    if let Some(days) = store.retention_days {
+        let cutoff = now_unix_seconds.saturating_sub(u64::from(days) * 86_400);
+        store
+            .entries
+            .retain(|entry| entry.timestamp_unix_seconds >= cutoff);
+    }
 }
 
 pub fn clear() -> Result<usize> {
@@ -165,6 +195,7 @@ fn record_entry_at(path: &Path, entry: HistoryEntry) -> Result<()> {
         return Ok(());
     }
     store.entries.push(entry);
+    prune_expired(&mut store, current_timestamp()?);
     if store.entries.len() > MAX_HISTORY_ENTRIES {
         let excess = store.entries.len() - MAX_HISTORY_ENTRIES;
         store.entries.drain(..excess);
@@ -301,8 +332,9 @@ mod tests {
     };
 
     use super::{
-        clear_at, entries_at, record_entry_at, record_skill_run_at, set_enabled_at, status_at,
-        HistoryEntry, HistorySource, SkillRunOutcome, MAX_HISTORY_ENTRIES,
+        clear_at, entries_at, record_entry_at, record_skill_run_at, set_enabled_at,
+        set_retention_days_at, status_at, HistoryEntry, HistorySource, SkillRunOutcome,
+        MAX_HISTORY_ENTRIES,
     };
 
     fn test_history_path() -> PathBuf {
@@ -319,7 +351,7 @@ mod tests {
     #[test]
     fn history_is_opt_in_and_clear_preserves_the_setting() {
         let path = test_history_path();
-        assert_eq!(status_at(&path).unwrap(), (false, 0));
+        assert_eq!(status_at(&path).unwrap(), (false, 0, None));
         record_skill_run_at(
             &path,
             "browser.open-url",
@@ -337,7 +369,7 @@ mod tests {
             SkillRunOutcome::UrlVerified,
         )
         .unwrap();
-        assert_eq!(status_at(&path).unwrap(), (true, 1));
+        assert_eq!(status_at(&path).unwrap(), (true, 1, None));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -345,7 +377,7 @@ mod tests {
             assert_eq!(metadata.permissions().mode() & 0o077, 0);
         }
         assert_eq!(clear_at(&path).unwrap(), 1);
-        assert_eq!(status_at(&path).unwrap(), (true, 0));
+        assert_eq!(status_at(&path).unwrap(), (true, 0, None));
 
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
     }
@@ -408,5 +440,28 @@ mod tests {
             "url": "https://example.com"
         }));
         assert!(entry.is_err());
+    }
+
+    #[test]
+    fn retention_days_prunes_expired_entries() {
+        let path = test_history_path();
+        set_enabled_at(&path, true).unwrap();
+        record_entry_at(
+            &path,
+            HistoryEntry {
+                timestamp_unix_seconds: 1,
+                source: HistorySource::DirectNavigation,
+                skill_id: None,
+                skill_version: None,
+                outcome: SkillRunOutcome::UrlVerified,
+            },
+        )
+        .unwrap();
+        assert_eq!(entries_at(&path).unwrap().len(), 1);
+        assert!(set_retention_days_at(&path, Some(0)).is_err());
+        set_retention_days_at(&path, Some(7)).unwrap();
+        assert!(entries_at(&path).unwrap().is_empty());
+        assert_eq!(status_at(&path).unwrap(), (true, 0, Some(7)));
+        fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
     }
 }

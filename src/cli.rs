@@ -143,12 +143,18 @@ pub async fn run() -> Result<()> {
         }
         Command::History { action } => match action {
             HistoryCommand::Status => {
-                let (enabled, entries) = history::status()?;
+                let (enabled, entries, retention_days) = history::status()?;
                 println!(
                     "Skill-run history is {}; {entries} record(s) stored.",
                     if enabled { "enabled" } else { "disabled" }
                 );
-                println!("At most 100 entries are retained.");
+                println!(
+                    "Retention: at most 100 entries{}.",
+                    match retention_days {
+                        Some(days) => format!(", pruned after {days} day(s)"),
+                        None => String::new(),
+                    }
+                );
                 println!("Only run source, optional skill ID/version, timestamp, and outcome are stored.");
             }
             HistoryCommand::List => {
@@ -170,6 +176,22 @@ pub async fn run() -> Result<()> {
                     println!("Deleted {removed} navigation-history record(s).");
                 } else {
                     println!("History clear cancelled.");
+                }
+            }
+            HistoryCommand::Retention { days } => {
+                let parsed = if days.trim().eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    Some(
+                        days.trim()
+                            .parse::<u32>()
+                            .context("Retention must be a positive integer number of days or 'none'")?,
+                    )
+                };
+                history::set_retention_days(parsed)?;
+                match parsed {
+                    Some(d) => println!("Set history retention to {d} day(s)."),
+                    None => println!("Disabled age-based history pruning (100-entry cap still applies)."),
                 }
             }
         },
