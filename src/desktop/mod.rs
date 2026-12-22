@@ -18,6 +18,8 @@ pub enum NavigationVerification {
 }
 
 impl LaunchTarget {
+    pub const ALL: [Self; 2] = [Self::Firefox, Self::Writer];
+
     pub fn id(self) -> &'static str {
         match self {
             Self::Firefox => "firefox",
@@ -65,20 +67,15 @@ pub struct ApplicationDescriptor {
 
 pub fn discover_applications() -> Vec<ApplicationDescriptor> {
     let linux_supported = cfg!(target_os = "linux");
-    vec![
-        ApplicationDescriptor {
-            id: LaunchTarget::Firefox.id(),
-            display_name: LaunchTarget::Firefox.display_name(),
+    LaunchTarget::ALL
+        .iter()
+        .map(|target| ApplicationDescriptor {
+            id: target.id(),
+            display_name: target.display_name(),
             platform: "linux",
             supported_on_current_os: linux_supported,
-        },
-        ApplicationDescriptor {
-            id: LaunchTarget::Writer.id(),
-            display_name: LaunchTarget::Writer.display_name(),
-            platform: "linux",
-            supported_on_current_os: linux_supported,
-        },
-    ]
+        })
+        .collect()
 }
 
 /// Narrow, typed interface for desktop application adapters.
@@ -104,7 +101,9 @@ impl DesktopAdapter for PlatformDesktopAdapter {
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::{launch, navigate, observe, record_teaching, verify_navigation};
+pub use linux::{
+    launch, navigate, observe, record_teaching, verify_navigation, wait_for_active_window,
+};
 
 #[cfg(not(target_os = "linux"))]
 pub fn launch(_target: LaunchTarget) -> Result<u32> {
@@ -119,6 +118,14 @@ pub fn navigate(_url: &str) -> Result<u32> {
 #[cfg(not(target_os = "linux"))]
 pub async fn verify_navigation(_expected_url: &str) -> Result<NavigationVerification> {
     bail!("Firefox accessibility verification is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn wait_for_active_window(
+    _target: LaunchTarget,
+    _max_wait: std::time::Duration,
+) -> Result<bool> {
+    bail!("Application readiness verification is currently supported only on Linux")
 }
 
 #[cfg(not(target_os = "linux"))]

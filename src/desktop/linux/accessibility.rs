@@ -44,6 +44,32 @@ pub async fn verify_navigation(expected_url: &str) -> Result<NavigationVerificat
         .context("Firefox URL-bar verification timed out after 10 seconds")?
 }
 
+/// Poll for an active window belonging to `target` up to `max_wait`, supporting Ctrl+C cancellation.
+pub async fn wait_for_active_window(target: LaunchTarget, max_wait: Duration) -> Result<bool> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let deadline = Instant::now() + max_wait;
+    let mut ticker = interval(Duration::from_millis(250));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                return Ok(false);
+            }
+            _ = ticker.tick() => {
+                if resolve_active_window(&connection, target).await.is_ok() {
+                    return Ok(true);
+                }
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}
+
 async fn verify_navigation_inner(expected_url: &str) -> Result<NavigationVerification> {
     let connection = AccessibilityConnection::new()
         .await

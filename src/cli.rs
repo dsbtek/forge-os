@@ -204,17 +204,67 @@ pub async fn run() -> Result<()> {
                     StageStatus::Ok,
                     format!("Spawned {} (PID {pid})", application.display_name()),
                 );
-                trace.record(
-                    LifecycleStage::Verify,
-                    StageStatus::Skipped,
-                    "Application readiness is not verified",
-                );
+                let verify_summary = format!("Verify {} active window readiness", application.display_name());
+                let verify_authorized = tool_config::authorize_tool(
+                    ToolId::UiObserve,
+                    &verify_summary,
+                    || confirm_launch_readiness(application),
+                )
+                .unwrap_or(false);
+                if verify_authorized {
+                    match desktop::wait_for_active_window(
+                        application,
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            trace.record(
+                                LifecycleStage::Verify,
+                                StageStatus::Ok,
+                                "Active window verified",
+                            );
+                            println!(
+                                "Started {} launcher process (PID {pid}); active window verified.",
+                                application.display_name()
+                            );
+                        }
+                        Ok(false) => {
+                            trace.record(
+                                LifecycleStage::Verify,
+                                StageStatus::Failed,
+                                "Active window not detected within 5s",
+                            );
+                            println!(
+                                "Started {} launcher process (PID {pid}); active window was not detected within 5s.",
+                                application.display_name()
+                            );
+                        }
+                        Err(err) => {
+                            trace.record(
+                                LifecycleStage::Verify,
+                                StageStatus::Failed,
+                                format!("Readiness check failed: {err:#}"),
+                            );
+                            println!(
+                                "Started {} launcher process (PID {pid}); readiness check failed: {err:#}",
+                                application.display_name()
+                            );
+                        }
+                    }
+                } else {
+                    trace.record(
+                        LifecycleStage::Verify,
+                        StageStatus::Skipped,
+                        "Application readiness verification skipped or declined",
+                    );
+                    println!(
+                        "Started {} launcher process (PID {pid}). Application readiness is not verified.",
+                        application.display_name()
+                    );
+                }
                 trace.record(LifecycleStage::Report, StageStatus::Ok, "Launch reported");
                 trace.print_summary();
-                println!(
-                    "Started {} launcher process (PID {pid}). Application readiness is not verified.",
-                    application.display_name()
-                );
             } else {
                 trace.record(
                     LifecycleStage::Authorize,
@@ -369,6 +419,18 @@ fn confirm_launch(application: LaunchTarget) -> Result<bool> {
     let mut response = String::new();
     io::stdin().read_line(&mut response)?;
     Ok(launch_confirmed(&response))
+}
+
+fn confirm_launch_readiness(application: LaunchTarget) -> Result<bool> {
+    eprint!(
+        "Wait up to 5s to verify {}'s active window on the accessibility bus? [y/N] ",
+        application.display_name()
+    );
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(observation_confirmed(&response))
 }
 
 fn launch_confirmed(response: &str) -> bool {
