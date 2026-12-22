@@ -5,9 +5,13 @@ use std::time::Duration;
 use crate::{
     config::Settings,
     planning::{PlanRequest, PlanResponse},
+    skills::RetrievedSkill,
 };
 
-use super::protocol::{ChatCompletionRequest, ChatCompletionResponse, ChatMessage};
+use super::protocol::{
+    ChatCompletionRequest, ChatCompletionResponse, ChatMessage, EmbeddingRequest,
+    EmbeddingResponse,
+};
 
 pub struct ModelClient {
     client: Client,
@@ -41,13 +45,14 @@ impl ModelClient {
         Ok(())
     }
 
-    pub async fn plan(&self, task: &str) -> Result<PlanResponse> {
+    pub async fn plan(&self, task: &str, retrieved_skills: &[RetrievedSkill]) -> Result<PlanResponse> {
+        let system_prompt = PlanRequest::build_system_prompt(retrieved_skills);
         let request = ChatCompletionRequest {
             model: &self.model,
             messages: vec![
                 ChatMessage {
                     role: "system",
-                    content: PlanRequest::SYSTEM_PROMPT,
+                    content: &system_prompt,
                 },
                 ChatMessage {
                     role: "user",
@@ -58,7 +63,8 @@ impl ModelClient {
             stream: false,
         };
         let url = self.endpoint("v1/chat/completions")?;
-        let response = self.authorize(self.client.post(url).json(&request))
+        let response = self
+            .authorize(self.client.post(url).header("X-Memory-Mode", "off").json(&request))
             .send()
             .await
             .context("Could not reach the configured model server")?;
@@ -80,7 +86,39 @@ impl ModelClient {
             .map(|choice| choice.message.content.as_str())
             .filter(|content| !content.trim().is_empty())
             .context("Model server returned no plan content")?;
-        serde_json::from_str(content).context("Model response was not a valid structured plan")
+        let cleaned = strip_markdown_json_fence(content);
+        serde_json::from_str(cleaned).context("Model response was not a valid structured plan")
+    }
+
+    pub async fn embed_batch(&self, model: &str, inputs: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let request = EmbeddingRequest {
+            model,
+            input: inputs.to_vec(),
+        };
+        let url = self.endpoint("v1/embeddings")?;
+        let response = self
+            .authorize(
+                self.client
+                    .post(url)
+                    .header("X-Memory-Mode", "off")
+                    .json(&request),
+            )
+            .send()
+            .await
+            .context("Could not reach the configured model server for embeddings")?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "Model server embeddings returned HTTP {} for model '{}'",
+                response.status(),
+                model
+            );
+        }
+        let mut parsed: EmbeddingResponse = response
+            .json()
+            .await
+            .context("Model server returned an invalid embeddings response")?;
+        parsed.data.sort_by_key(|item| item.index);
+        Ok(parsed.data.into_iter().map(|item| item.embedding).collect())
     }
 
     fn endpoint(&self, path: &str) -> Result<Url> {
@@ -96,4 +134,19 @@ impl ModelClient {
             None => request,
         }
     }
+}
+
+fn strip_markdown_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```json") {
+        if let Some(inner) = rest.strip_suffix("```") {
+            return inner.trim();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some(inner) = rest.strip_suffix("```") {
+            return inner.trim();
+        }
+    }
+    trimmed
 }

@@ -46,5 +46,20 @@ pub fn catalog() -> Vec<SkillInfo> {
             description: "Propose editing a user-selected Writer document",
             implemented: false,
         },
+        SkillInfo {
+            operation: Operation::WebSearch,
+            description: "Propose a read-only web search for public information",
+            implemented: false,
+        },
+        SkillInfo {
+            operation: Operation::WorkspaceRead,
+            description: "Propose reading files in the active workspace",
+            implemented: false,
+        },
+        SkillInfo {
+            operation: Operation::WorkspaceWrite,
+            description: "Propose writing or updating files in the active workspace after diff review",
+            implemented: false,
+        },
     ]
 }

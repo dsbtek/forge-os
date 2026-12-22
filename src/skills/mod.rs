@@ -1,12 +1,14 @@
 mod catalog;
-mod manifest;
-mod registry;
+pub mod manifest;
+pub mod registry;
+pub mod retriever;
 mod teaching;
 
 pub use catalog::catalog;
 pub use manifest::{validate_manifest_file, validate_navigation_skill_file};
 pub use registry::{
-    activate_skill_version, install_navigation_skill, list_installed_skills,
-    resolve_installed_skill, resolve_navigation_skill_for_task, rollback_skill_version,
+    activate_skill_version, install_skill, list_installed_skills, load_active_skill_documents,
+    resolve_installed_skill, rollback_skill_version,
 };
+pub use retriever::{retrieve_skills, RetrievedSkill};
 pub use teaching::{new_teaching_draft, save_teaching_draft, validate_draft_name, TeachingDraft};

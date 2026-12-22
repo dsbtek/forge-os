@@ -52,6 +52,16 @@ pub enum Command {
     },
     /// List installed, runnable local skill versions
     ListInstalledSkills,
+    /// Retrieve the most relevant installed skills for a natural-language task
+    RetrieveSkills {
+        /// Natural-language task description
+        task: String,
+    },
+    /// Inspect or configure per-tool approval policies (disabled, ask, auto)
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommand,
+    },
     /// Run a validated single-step Firefox navigation skill
     RunSkill {
         /// Path to a JSON skill manifest
@@ -119,6 +129,21 @@ pub enum HistoryCommand {
     Disable,
     /// Delete all saved history entries
     Clear,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum PolicyCommand {
+    /// Show current approval mode for each policy-gated tool
+    Status,
+    /// Set the approval mode (disabled, ask, or auto) for a tool
+    Set {
+        #[arg(value_enum)]
+        tool: crate::policy::tool_config::ToolId,
+        #[arg(value_enum)]
+        mode: crate::policy::tool_config::ToolApprovalMode,
+    },
+    /// Reset all tool approval modes to safe defaults
+    Reset,
 }
 
 pub struct Settings {

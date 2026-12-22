@@ -11,13 +11,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::storage::{create_private_file, data_home_directory, ensure_private_directory};
 
-use super::manifest::load_navigation_skill_file;
+use super::manifest::{load_skill_file, SkillManifest};
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct InstalledSkill {
     pub id: String,
     pub version: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    pub tags: Vec<String>,
     pub active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveSkillDocument {
+    pub manifest: SkillManifest,
+    pub path: PathBuf,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -35,8 +45,12 @@ struct VersionSelection {
     previous_version: Option<String>,
 }
 
-pub fn install_navigation_skill(path: &Path) -> Result<InstalledSkill> {
-    install_navigation_skill_at(path, &skills_directory()?)
+pub fn install_skill(path: &Path) -> Result<InstalledSkill> {
+    install_skill_at(path, &skills_directory()?)
+}
+
+pub fn load_active_skill_documents() -> Result<Vec<ActiveSkillDocument>> {
+    load_active_skill_documents_at(&skills_directory()?)
 }
 
 pub fn list_installed_skills() -> Result<Vec<InstalledSkill>> {
@@ -58,12 +72,10 @@ pub fn rollback_skill_version(id: &str) -> Result<InstalledSkill> {
     rollback_skill_version_at(&skills_directory()?, id)
 }
 
-pub fn resolve_navigation_skill_for_task(task: &str) -> Result<(InstalledSkill, PathBuf)> {
-    resolve_navigation_skill_for_task_at(task, &skills_directory()?)
-}
-
-fn install_navigation_skill_at(path: &Path, directory: &Path) -> Result<InstalledSkill> {
-    let (id, version, contents) = load_navigation_skill_file(path)?;
+fn install_skill_at(path: &Path, directory: &Path) -> Result<InstalledSkill> {
+    let (manifest, contents) = load_skill_file(path)?;
+    let id = manifest.id;
+    let version = manifest.version;
     ensure_private_directory(directory, "skill registry")?;
     let mut selections = load_version_selections(directory)?;
 
@@ -162,8 +174,10 @@ fn list_installed_skills_at(directory: &Path) -> Result<Vec<(InstalledSkill, Pat
             continue;
         }
 
-        let (id, version, _) = load_navigation_skill_file(&path)
+        let (manifest, _) = load_skill_file(&path)
             .with_context(|| format!("Invalid installed skill {}", path.display()))?;
+        let id = manifest.id;
+        let version = manifest.version;
         let expected_filename = format!("{id}-{version}.json");
         if entry.file_name().to_str() != Some(expected_filename.as_str()) {
             bail!(
@@ -175,6 +189,9 @@ fn list_installed_skills_at(directory: &Path) -> Result<Vec<(InstalledSkill, Pat
             InstalledSkill {
                 id,
                 version,
+                name: manifest.name,
+                domain: manifest.domain,
+                tags: manifest.tags,
                 active: false,
             },
             path,
@@ -232,6 +249,18 @@ fn list_installed_skills_at(directory: &Path) -> Result<Vec<(InstalledSkill, Pat
             .then_with(|| left.version.cmp(&right.version))
     });
     Ok(skills)
+}
+
+fn load_active_skill_documents_at(directory: &Path) -> Result<Vec<ActiveSkillDocument>> {
+    let installed = list_installed_skills_at(directory)?;
+    let mut active_docs = Vec::new();
+    for (skill, path) in installed {
+        if skill.active {
+            let (manifest, _) = load_skill_file(&path)?;
+            active_docs.push(ActiveSkillDocument { manifest, path });
+        }
+    }
+    Ok(active_docs)
 }
 
 fn skills_directory() -> Result<PathBuf> {
@@ -416,6 +445,7 @@ fn resolve_installed_skill_at(directory: &Path, id: &str, version: &str) -> Resu
         .with_context(|| format!("No installed skill matches {id}@{version}"))
 }
 
+#[cfg(test)]
 fn resolve_navigation_skill_for_task_at(
     task: &str,
     directory: &Path,
@@ -438,6 +468,9 @@ fn resolve_navigation_skill_for_task_at(
             InstalledSkill {
                 id: skill.id.clone(),
                 version: skill.version.clone(),
+                name: skill.name.clone(),
+                domain: skill.domain.clone(),
+                tags: skill.tags.clone(),
                 active: skill.active,
             },
             path.clone(),
@@ -453,6 +486,7 @@ fn resolve_navigation_skill_for_task_at(
     }
 }
 
+#[cfg(test)]
 fn is_supported_navigation_task(task: &str) -> bool {
     let words: Vec<_> = task
         .split(|character: char| !character.is_ascii_alphanumeric())
@@ -479,7 +513,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        activate_skill_version_at, install_navigation_skill_at, list_installed_skills_at,
+        activate_skill_version_at, install_skill_at, list_installed_skills_at,
         resolve_installed_skill_at, resolve_navigation_skill_for_task_at,
         rollback_skill_version_at, VERSION_SELECTIONS_FILENAME,
     };
@@ -530,7 +564,7 @@ mod tests {
         let registry = root.join("registry");
         fs::write(&source, navigation_manifest("1.0.0")).unwrap();
 
-        let installed = install_navigation_skill_at(&source, &registry).unwrap();
+        let installed = install_skill_at(&source, &registry).unwrap();
         assert_eq!(installed.id, "browser.open-url");
         assert_eq!(installed.version, "1.0.0");
         assert!(installed.active);
@@ -543,10 +577,10 @@ mod tests {
             listed[0].1
         );
         assert!(resolve_installed_skill_at(&registry, "browser.open-url", "2.0.0").is_err());
-        assert!(install_navigation_skill_at(&source, &registry).is_err());
+        assert!(install_skill_at(&source, &registry).is_err());
 
         fs::write(&next_source, navigation_manifest("2.0.0")).unwrap();
-        let next = install_navigation_skill_at(&next_source, &registry).unwrap();
+        let next = install_skill_at(&next_source, &registry).unwrap();
         assert_eq!(next.version, "2.0.0");
         assert!(!next.active);
         assert_eq!(list_installed_skills_at(&registry).unwrap().len(), 2);
@@ -573,7 +607,7 @@ mod tests {
         let registry = root.join("registry");
         fs::write(&source, navigation_manifest("1.0.0")).unwrap();
 
-        install_navigation_skill_at(&source, &registry).unwrap();
+        install_skill_at(&source, &registry).unwrap();
         let installed = list_installed_skills_at(&registry).unwrap();
         let installed_path = installed.into_iter().next().unwrap().1;
         fs::write(installed_path, b"{").unwrap();
@@ -597,7 +631,7 @@ mod tests {
         let source = root.join("source.json");
         let registry = root.join("registry");
         fs::write(&source, navigation_manifest("1.0.0")).unwrap();
-        install_navigation_skill_at(&source, &registry).unwrap();
+        install_skill_at(&source, &registry).unwrap();
 
         assert!(resolve_navigation_skill_for_task_at("Open Firefox", &registry).is_ok());
         assert!(resolve_navigation_skill_for_task_at("Open Writer", &registry).is_err());
@@ -615,8 +649,8 @@ mod tests {
         let registry = root.join("registry");
         fs::write(&source, navigation_manifest("1.0.0")).unwrap();
         fs::write(&next_source, navigation_manifest("2.0.0")).unwrap();
-        install_navigation_skill_at(&source, &registry).unwrap();
-        install_navigation_skill_at(&next_source, &registry).unwrap();
+        install_skill_at(&source, &registry).unwrap();
+        install_skill_at(&next_source, &registry).unwrap();
 
         let (initial, _) =
             resolve_navigation_skill_for_task_at("Navigate Firefox", &registry).unwrap();
@@ -652,7 +686,7 @@ mod tests {
         let source = root.join("source.json");
         let registry = root.join("registry");
         fs::write(&source, navigation_manifest("1.0.0")).unwrap();
-        install_navigation_skill_at(&source, &registry).unwrap();
+        install_skill_at(&source, &registry).unwrap();
 
         assert!(rollback_skill_version_at(&registry, "browser.open-url").is_err());
         fs::remove_dir_all(root).unwrap();

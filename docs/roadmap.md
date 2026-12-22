@@ -28,7 +28,7 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Add a local model gateway using the OpenAI-compatible `llama.cpp` API described in the model integration guide.
 - Add local configuration, structured logs with sensitive content excluded, and a user-visible execution trace.
 - Define interfaces for application discovery, launch, observation, action, and verification.
-- Keep typed and future spoken conversation input/output separate from action authorization and execution.
+- Keep typed and spoken (voice-to-text / text-to-voice) conversation input/output separate from action authorization and execution.
 
 **Exit criteria**
 
@@ -73,8 +73,8 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 
 **Build**
 
-- Match a natural-language request to an installed skill and check its prerequisites before execution.
-- Show a concise action plan and obtain confirmation when required by the risk policy.
+- Dynamically retrieve relevant skills from the local library for a natural-language request (e.g., internet-browsing or coding skills) using semantic and keyword retrieval instead of pre-configured, hardcoded matching, and check prerequisites before execution.
+- Show a concise action plan and enforce user-configurable per-tool policies (`disabled`, `ask` for human-in-the-loop approval, or `auto` when explicitly toggled by the user).
 - Execute steps against observed application state, with bounded retries and recovery paths.
 - Add task-specific verification, such as checking a visible state change, a saved record, or an expected file.
 - Stop and ask when the interface differs materially from the learned workflow.
@@ -114,13 +114,13 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Expand operating-system and application coverage based on user demand and test availability.
 - Test accessibility, localization, scaling, latency, and application-version differences.
 - Publish compatibility metadata and clearly communicate unsupported workflows.
-- Add optional spoken task input and spoken responses, with explicit microphone permission, a visible listening state, user-controlled stop, and no raw-audio retention by default.
+- Add optional voice-to-text (STT) task input and text-to-voice (TTS) spoken responses so users can either speak to the agent or type, with explicit microphone permission, a visible listening/speaking state, user-controlled stop, local-first processing, and no raw-audio retention by default.
 
 **Exit criteria**
 
 - Each supported platform/application combination has its own execution and verification coverage.
 - A skill is offered only where its declared requirements and permissions are satisfied.
-- Voice input/output can be enabled or disabled independently of desktop action permissions.
+- Voice-to-text input and text-to-voice output can be enabled or disabled independently of desktop action permissions.
 
 ## Phase 7 — Optional shared learning and distribution
 

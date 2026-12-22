@@ -1,3 +1,5 @@
+pub mod tool_config;
+
 use anyhow::{bail, Result};
 
 use crate::planning::{Application, Operation, PlanResponse, PlanStatus};
@@ -55,10 +57,19 @@ pub fn validate_plan(plan: &PlanResponse) -> Result<()> {
             Operation::DocumentCreate | Operation::DocumentEdit => {
                 step.application == Application::LibreOfficeWriter
             }
+            Operation::WebSearch => step.application == Application::Web,
+            Operation::WorkspaceRead | Operation::WorkspaceWrite => {
+                step.application == Application::Workspace
+            }
             Operation::AppLaunch
             | Operation::UiObserve
             | Operation::UiActivate
-            | Operation::UiTypeText => true,
+            | Operation::UiTypeText => {
+                matches!(
+                    step.application,
+                    Application::Firefox | Application::LibreOfficeWriter
+                )
+            }
         };
         if !valid_pair {
             bail!(

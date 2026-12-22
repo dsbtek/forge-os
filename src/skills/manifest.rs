@@ -1,49 +1,58 @@
 use std::{collections::HashSet, fs, path::Path};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_STEPS: usize = 50;
 const MAX_VERIFICATIONS: usize = 20;
+const MAX_TAGS: usize = 20;
+const MAX_GUIDANCE_CHARS: usize = 4000;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SkillManifest {
-    format_version: u32,
-    id: String,
-    version: String,
-    name: String,
-    description: String,
-    platforms: Vec<String>,
-    applications: Vec<String>,
-    preconditions: Vec<String>,
-    capabilities: Vec<SkillCapability>,
-    steps: Vec<SkillStep>,
-    verification: Vec<SkillVerification>,
-    limitations: Vec<String>,
+pub struct SkillManifest {
+    pub format_version: u32,
+    pub id: String,
+    pub version: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub guidance: Option<String>,
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub applications: Vec<String>,
+    pub preconditions: Vec<String>,
+    pub capabilities: Vec<SkillCapability>,
+    pub steps: Vec<SkillStep>,
+    pub verification: Vec<SkillVerification>,
+    pub limitations: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct SkillStep {
-    id: String,
-    operation: SkillOperation,
-    parameters: Map<String, Value>,
-    max_retries: u8,
+pub struct SkillStep {
+    pub id: String,
+    pub operation: SkillOperation,
+    pub parameters: Map<String, Value>,
+    pub max_retries: u8,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct SkillVerification {
-    id: String,
-    condition: VerificationCondition,
-    parameters: Map<String, Value>,
+pub struct SkillVerification {
+    pub id: String,
+    pub condition: VerificationCondition,
+    pub parameters: Map<String, Value>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-enum SkillOperation {
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SkillOperation {
     #[serde(rename = "app.launch")]
     AppLaunch,
     #[serde(rename = "ui.observe")]
@@ -58,12 +67,18 @@ enum SkillOperation {
     DocumentCreate,
     #[serde(rename = "document.edit")]
     DocumentEdit,
+    #[serde(rename = "web.search")]
+    WebSearch,
+    #[serde(rename = "workspace.read")]
+    WorkspaceRead,
+    #[serde(rename = "workspace.write")]
+    WorkspaceWrite,
     #[serde(rename = "task.verify")]
     TaskVerify,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-enum SkillCapability {
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SkillCapability {
     #[serde(rename = "app.launch")]
     AppLaunch,
     #[serde(rename = "ui.observe")]
@@ -78,10 +93,16 @@ enum SkillCapability {
     DocumentCreate,
     #[serde(rename = "document.edit")]
     DocumentEdit,
+    #[serde(rename = "web.search")]
+    WebSearch,
+    #[serde(rename = "workspace.read")]
+    WorkspaceRead,
+    #[serde(rename = "workspace.write")]
+    WorkspaceWrite,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-enum VerificationCondition {
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum VerificationCondition {
     #[serde(rename = "window_title_matches")]
     WindowTitleMatches,
     #[serde(rename = "url_origin_matches")]
@@ -104,10 +125,13 @@ impl SkillOperation {
             Self::BrowserNavigate => SkillCapability::BrowserNavigate,
             Self::DocumentCreate => SkillCapability::DocumentCreate,
             Self::DocumentEdit => SkillCapability::DocumentEdit,
+            Self::WebSearch => SkillCapability::WebSearch,
+            Self::WorkspaceRead => SkillCapability::WorkspaceRead,
+            Self::WorkspaceWrite => SkillCapability::WorkspaceWrite,
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::AppLaunch => "app.launch",
             Self::UiObserve => "ui.observe",
@@ -116,13 +140,16 @@ impl SkillOperation {
             Self::BrowserNavigate => "browser.navigate",
             Self::DocumentCreate => "document.create",
             Self::DocumentEdit => "document.edit",
+            Self::WebSearch => "web.search",
+            Self::WorkspaceRead => "workspace.read",
+            Self::WorkspaceWrite => "workspace.write",
             Self::TaskVerify => "task.verify",
         }
     }
 }
 
 impl SkillCapability {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::AppLaunch => "app.launch",
             Self::UiObserve => "ui.observe",
@@ -131,6 +158,9 @@ impl SkillCapability {
             Self::BrowserNavigate => "browser.navigate",
             Self::DocumentCreate => "document.create",
             Self::DocumentEdit => "document.edit",
+            Self::WebSearch => "web.search",
+            Self::WorkspaceRead => "workspace.read",
+            Self::WorkspaceWrite => "workspace.write",
         }
     }
 }
@@ -146,12 +176,11 @@ pub fn validate_navigation_skill_file(path: &Path) -> Result<(String, String, Ve
     Ok((manifest.id, manifest.version, manifest.preconditions))
 }
 
-pub(super) fn load_navigation_skill_file(path: &Path) -> Result<(String, String, Vec<u8>)> {
+pub(super) fn load_skill_file(path: &Path) -> Result<(SkillManifest, Vec<u8>)> {
     let contents = read_manifest_bytes(path)?;
     let manifest = parse_manifest(&contents)
         .with_context(|| format!("Invalid skill manifest {}", path.display()))?;
-    validate_navigation_skill(&manifest)?;
-    Ok((manifest.id, manifest.version, contents))
+    Ok((manifest, contents))
 }
 
 fn read_manifest_file(path: &Path) -> Result<SkillManifest> {
@@ -228,6 +257,18 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
     }
     validate_bounded_text(&manifest.name, 1, 120, "Skill name")?;
     validate_bounded_text(&manifest.description, 1, 1000, "Skill description")?;
+    if let Some(domain) = &manifest.domain {
+        validate_bounded_text(domain, 1, 64, "Skill domain")?;
+    }
+    if manifest.tags.len() > MAX_TAGS {
+        bail!("Skill tags must contain at most {MAX_TAGS} entries");
+    }
+    for tag in &manifest.tags {
+        validate_bounded_text(tag, 1, 64, "Skill tag")?;
+    }
+    if let Some(guidance) = &manifest.guidance {
+        validate_bounded_text(guidance, 1, MAX_GUIDANCE_CHARS, "Skill guidance")?;
+    }
     validate_string_list(&manifest.preconditions, "Skill preconditions")?;
     validate_string_list(&manifest.limitations, "Skill limitations")?;
 
@@ -241,13 +282,25 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
     }
     ensure_unique(manifest.platforms.iter().map(String::as_str), "Platform")?;
 
-    if manifest.applications.is_empty()
-        || manifest
-            .applications
-            .iter()
-            .any(|application| !matches!(application.as_str(), "firefox" | "libreoffice-writer"))
+    if manifest
+        .applications
+        .iter()
+        .any(|application| !matches!(application.as_str(), "firefox" | "libreoffice-writer" | "workspace" | "web"))
     {
-        bail!("Skill applications must use the allow-listed Firefox or LibreOffice Writer IDs");
+        bail!("Skill applications must use allow-listed IDs ('firefox', 'libreoffice-writer', 'workspace', or 'web')");
+    }
+    if manifest.applications.is_empty()
+        && !manifest.steps.iter().all(|step| {
+            matches!(
+                step.operation,
+                SkillOperation::WebSearch
+                    | SkillOperation::WorkspaceRead
+                    | SkillOperation::WorkspaceWrite
+                    | SkillOperation::TaskVerify
+            )
+        })
+    {
+        bail!("Skills with desktop application steps must declare their target applications");
     }
     ensure_unique(
         manifest.applications.iter().map(String::as_str),
@@ -377,6 +430,9 @@ fn validate_operation_compatibility(manifest: &SkillManifest, step: &SkillStep) 
         SkillOperation::UiObserve
         | SkillOperation::UiActivate
         | SkillOperation::UiTypeText
+        | SkillOperation::WebSearch
+        | SkillOperation::WorkspaceRead
+        | SkillOperation::WorkspaceWrite
         | SkillOperation::TaskVerify => {}
     }
     Ok(())

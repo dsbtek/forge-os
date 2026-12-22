@@ -28,3 +28,20 @@ pub struct Choice {
 pub struct ResponseMessage {
     pub content: String,
 }
+
+#[derive(Serialize)]
+pub struct EmbeddingRequest<'a> {
+    pub model: &'a str,
+    pub input: Vec<&'a str>,
+}
+
+#[derive(Deserialize)]
+pub struct EmbeddingResponse {
+    pub data: Vec<EmbeddingData>,
+}
+
+#[derive(Deserialize)]
+pub struct EmbeddingData {
+    pub index: usize,
+    pub embedding: Vec<f32>,
+}

@@ -7,12 +7,16 @@ use std::{
 };
 
 use crate::{
-    config::{Cli, Command, HistoryCommand, Settings},
+    config::{Cli, Command, HistoryCommand, PolicyCommand, Settings},
     desktop::{self, LaunchTarget, SemanticEvent},
     history::{self, SkillRunOutcome},
     model::ModelClient,
     planning::Plan,
-    policy::{missing_required_input, validate_plan_for_task},
+    policy::{
+        missing_required_input,
+        tool_config::{self, ToolApprovalMode, ToolId},
+        validate_plan_for_task,
+    },
     skills::{self, catalog},
 };
 
@@ -37,9 +41,9 @@ pub async fn run() -> Result<()> {
             );
         }
         Command::InstallSkill { path } => {
-            let skill = skills::install_navigation_skill(&path)?;
+            let skill = skills::install_skill(&path)?;
             println!(
-                "Installed immutable navigation skill {}@{} ({}).",
+                "Installed immutable skill {}@{} ({}).",
                 skill.id,
                 skill.version,
                 if skill.active { "active" } else { "inactive" }
@@ -65,6 +69,41 @@ pub async fn run() -> Result<()> {
                 serde_json::to_string_pretty(&skills::list_installed_skills()?)?
             );
         }
+        Command::RetrieveSkills { task } => {
+            if task.trim().is_empty() {
+                anyhow::bail!("Task must not be empty");
+            }
+            let docs = skills::load_active_skill_documents()?;
+            let model = Settings::from_values(&cli.llama_url, &cli.model)
+                .ok()
+                .and_then(|s| ModelClient::new(s).ok());
+            let retrieved = skills::retrieve_skills(&task, &docs, model.as_ref(), 3).await;
+            let summaries: Vec<_> = retrieved.iter().map(|s| s.summary()).collect();
+            println!("{}", serde_json::to_string_pretty(&summaries)?);
+        }
+        Command::Policy { action } => match action {
+            PolicyCommand::Status => {
+                for (tool, mode) in tool_config::status()? {
+                    println!("{:<20} {}", tool.as_str(), mode.as_str());
+                }
+            }
+            PolicyCommand::Set { tool, mode } => {
+                if mode == ToolApprovalMode::Auto && !confirm_auto_policy(tool)? {
+                    println!("Policy update cancelled.");
+                } else {
+                    tool_config::set_mode(tool, mode)?;
+                    println!(
+                        "Updated tool '{}' policy to '{}'.",
+                        tool.as_str(),
+                        mode.as_str()
+                    );
+                }
+            }
+            PolicyCommand::Reset => {
+                tool_config::reset()?;
+                println!("Reset all tool policies to safe defaults.");
+            }
+        },
         Command::RunSkill { path, url } => {
             run_navigation_skill(&path, &url, None).await?;
         }
@@ -73,12 +112,35 @@ pub async fn run() -> Result<()> {
             run_navigation_skill(&path, &url, Some((&id, &version))).await?;
         }
         Command::RunTask { task, url } => {
-            let (skill, path) = skills::resolve_navigation_skill_for_task(&task)?;
-            eprintln!(
-                "Matched task to installed skill {}@{}.",
-                skill.id, skill.version
-            );
-            run_navigation_skill(&path, &url, Some((&skill.id, &skill.version))).await?;
+            let docs = skills::load_active_skill_documents()?;
+            let model = Settings::from_values(&cli.llama_url, &cli.model)
+                .ok()
+                .and_then(|s| ModelClient::new(s).ok());
+            let retrieved = skills::retrieve_skills(&task, &docs, model.as_ref(), 3).await;
+            if let Some(best) = retrieved.first() {
+                eprintln!(
+                    "Retrieved skill {}@{} (score: {:.2}).",
+                    best.manifest.id, best.manifest.version, best.score
+                );
+                if skills::validate_navigation_skill_file(&best.path).is_ok() {
+                    run_navigation_skill(
+                        &best.path,
+                        &url,
+                        Some((&best.manifest.id, &best.manifest.version)),
+                    )
+                    .await?;
+                } else {
+                    anyhow::bail!(
+                        "Retrieved skill {}@{} is not yet executable by run-task (currently only single-step Firefox navigation skills execute directly; use `plan` to inspect its guided plan).",
+                        best.manifest.id,
+                        best.manifest.version
+                    );
+                }
+            } else {
+                anyhow::bail!(
+                    "No active installed skill matched this task. Install a relevant skill with `install-skill` or teach one with `teach`."
+                );
+            }
         }
         Command::History { action } => match action {
             HistoryCommand::Status => {
@@ -113,7 +175,10 @@ pub async fn run() -> Result<()> {
             }
         },
         Command::Launch { application } => {
-            if confirm_launch(application)? {
+            let summary = format!("Launch {}", application.display_name());
+            if tool_config::authorize_tool(ToolId::AppLaunch, &summary, || {
+                confirm_launch(application)
+            })? {
                 let pid = desktop::launch(application)?;
                 println!(
                     "Started {} launcher process (PID {pid}). Application readiness is not verified.",
@@ -125,7 +190,10 @@ pub async fn run() -> Result<()> {
         }
         Command::Navigate { url } => {
             let url = desktop::normalize_navigation_url(&url)?;
-            if confirm_navigation(&url)? {
+            let summary = format!("Open {url} in Firefox");
+            if tool_config::authorize_tool(ToolId::BrowserNavigate, &summary, || {
+                confirm_navigation(&url)
+            })? {
                 record_execution_result(
                     execute_navigation(&url).await,
                     history::record_direct_navigation,
@@ -138,7 +206,10 @@ pub async fn run() -> Result<()> {
             }
         }
         Command::Observe { application } => {
-            if confirm_observation(application)? {
+            let summary = format!("Observe {} accessibility tree", application.display_name());
+            if tool_config::authorize_tool(ToolId::UiObserve, &summary, || {
+                confirm_observation(application)
+            })? {
                 let observation = desktop::observe(application).await?;
                 println!("{}", serde_json::to_string_pretty(&observation)?);
             } else {
@@ -162,13 +233,28 @@ pub async fn run() -> Result<()> {
             if task.trim().is_empty() {
                 anyhow::bail!("Task must not be empty");
             }
+            let docs = skills::load_active_skill_documents()?;
+            let model = ModelClient::new(Settings::from_values(&cli.llama_url, &cli.model)?)?;
+            let retrieved = skills::retrieve_skills(&task, &docs, Some(&model), 3).await;
+            if !retrieved.is_empty() {
+                let labels: Vec<_> = retrieved
+                    .iter()
+                    .map(|s| format!("{}@{}(score={:.2})", s.manifest.id, s.manifest.version, s.score))
+                    .collect();
+                eprintln!("Retrieved skills: {}", labels.join(", "));
+            } else {
+                eprintln!("No active installed skills matched this task; planning with base rules only.");
+            }
+            let matched_ids: Vec<String> = retrieved
+                .iter()
+                .map(|s| format!("{}@{}", s.manifest.id, s.manifest.version))
+                .collect();
             let plan = if let Some(question) = missing_required_input(&task) {
                 Plan::needs_clarification(question)
             } else {
-                let model = ModelClient::new(Settings::from_values(&cli.llama_url, &cli.model)?)?;
-                let proposal = model.plan(&task).await?;
+                let proposal = model.plan(&task, &retrieved).await?;
                 validate_plan_for_task(&task, &proposal)?;
-                Plan::from(proposal)
+                Plan::from_response(proposal, matched_ids)
             };
             println!(
                 "{}",
@@ -219,7 +305,10 @@ async fn run_navigation_skill(
         anyhow::bail!("Installed skill identity changed while it was being prepared to run");
     }
     let url = desktop::normalize_navigation_url(raw_url)?;
-    if confirm_skill_navigation(&id, &version, &preconditions, &url)? {
+    let summary = format!("Run skill {id}@{version} to open {url} in Firefox");
+    if tool_config::authorize_tool(ToolId::BrowserNavigate, &summary, || {
+        confirm_skill_navigation(&id, &version, &preconditions, &url)
+    })? {
         record_execution_result(
             execute_navigation(&url).await,
             |outcome| history::record_skill_run(&id, &version, outcome),
@@ -275,7 +364,10 @@ fn confirm_skill_navigation(
 
 async fn execute_navigation(url: &str) -> Result<SkillRunOutcome> {
     let pid = desktop::navigate(url)?;
-    if confirm_navigation_verification(url)? {
+    let verify_summary = format!("Verify Firefox address bar matches {url}");
+    if tool_config::authorize_tool(ToolId::UiObserve, &verify_summary, || {
+        confirm_navigation_verification(url)
+    })? {
         let verification = desktop::verify_navigation(url)
             .await
             .map_err(|error| {
@@ -309,6 +401,18 @@ async fn execute_navigation(url: &str) -> Result<SkillRunOutcome> {
         );
         Ok(SkillRunOutcome::VerificationDeclined)
     }
+}
+
+fn confirm_auto_policy(tool: ToolId) -> Result<bool> {
+    eprint!(
+        "Enable automatic execution (no human-in-the-loop prompt) for tool '{}'? [y/N] ",
+        tool.as_str()
+    );
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(launch_confirmed(&response))
 }
 
 fn confirm_history_clear() -> Result<bool> {
