@@ -150,3 +150,24 @@ fn strip_markdown_json_fence(raw: &str) -> &str {
     }
     trimmed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::strip_markdown_json_fence;
+
+    #[test]
+    fn strips_optional_markdown_json_fences() {
+        assert_eq!(
+            strip_markdown_json_fence("```json\n{\"status\":\"ready\"}\n```"),
+            "{\"status\":\"ready\"}"
+        );
+        assert_eq!(
+            strip_markdown_json_fence("```\n{\"status\":\"ready\"}\n```"),
+            "{\"status\":\"ready\"}"
+        );
+        assert_eq!(
+            strip_markdown_json_fence("  {\"status\":\"ready\"}  "),
+            "{\"status\":\"ready\"}"
+        );
+    }
+}

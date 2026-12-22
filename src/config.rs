@@ -28,6 +28,8 @@ pub enum Command {
     CheckModel,
     /// List planned automation capabilities
     Skills,
+    /// List allow-listed desktop applications for the current platform
+    Apps,
     /// Validate a local Version 1 skill manifest without installing or executing it
     ValidateSkill {
         /// Path to a JSON skill manifest

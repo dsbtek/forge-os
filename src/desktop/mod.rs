@@ -55,6 +55,51 @@ pub fn normalize_navigation_url(raw_url: &str) -> Result<String> {
     Ok(normalized)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ApplicationDescriptor {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub platform: &'static str,
+    pub supported_on_current_os: bool,
+}
+
+pub fn discover_applications() -> Vec<ApplicationDescriptor> {
+    let linux_supported = cfg!(target_os = "linux");
+    vec![
+        ApplicationDescriptor {
+            id: LaunchTarget::Firefox.id(),
+            display_name: LaunchTarget::Firefox.display_name(),
+            platform: "linux",
+            supported_on_current_os: linux_supported,
+        },
+        ApplicationDescriptor {
+            id: LaunchTarget::Writer.id(),
+            display_name: LaunchTarget::Writer.display_name(),
+            platform: "linux",
+            supported_on_current_os: linux_supported,
+        },
+    ]
+}
+
+/// Narrow, typed interface for desktop application adapters.
+/// Adapters never accept raw shell commands or unvalidated model output.
+pub trait DesktopAdapter {
+    fn launch(&self, target: LaunchTarget) -> Result<u32>;
+    fn navigate(&self, url: &str) -> Result<u32>;
+}
+
+pub struct PlatformDesktopAdapter;
+
+impl DesktopAdapter for PlatformDesktopAdapter {
+    fn launch(&self, target: LaunchTarget) -> Result<u32> {
+        launch(target)
+    }
+
+    fn navigate(&self, url: &str) -> Result<u32> {
+        navigate(url)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux;
 
@@ -128,5 +173,13 @@ mod tests {
     fn rejects_oversized_navigation_urls() {
         let url = format!("https://example.com/{}", "a".repeat(2048));
         assert!(normalize_navigation_url(&url).is_err());
+    }
+
+    #[test]
+    fn discovers_allow_listed_applications() {
+        let apps = super::discover_applications();
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].id, "firefox");
+        assert_eq!(apps[1].id, "libreoffice-writer");
     }
 }

@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     config::{Cli, Command, HistoryCommand, PolicyCommand, Settings},
-    desktop::{self, LaunchTarget, SemanticEvent},
+    desktop::{self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent},
     history::{self, SkillRunOutcome},
     model::ModelClient,
     planning::Plan,
@@ -18,6 +18,7 @@ use crate::{
         validate_plan_for_task,
     },
     skills::{self, catalog},
+    trace::{ExecutionTrace, LifecycleStage, StageStatus},
 };
 
 pub async fn run() -> Result<()> {
@@ -30,6 +31,12 @@ pub async fn run() -> Result<()> {
         }
         Command::Skills => {
             println!("{}", serde_json::to_string_pretty(&catalog())?);
+        }
+        Command::Apps => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&desktop::discover_applications())?
+            );
         }
         Command::ValidateSkill { path } => {
             let (id, version, step_count) = skills::validate_manifest_file(&path)?;
@@ -175,32 +182,85 @@ pub async fn run() -> Result<()> {
             }
         },
         Command::Launch { application } => {
+            let mut trace = ExecutionTrace::new();
+            trace.record(
+                LifecycleStage::Accept,
+                StageStatus::Ok,
+                format!("Launch request for {}", application.display_name()),
+            );
             let summary = format!("Launch {}", application.display_name());
             if tool_config::authorize_tool(ToolId::AppLaunch, &summary, || {
                 confirm_launch(application)
             })? {
-                let pid = desktop::launch(application)?;
+                trace.record(
+                    LifecycleStage::Authorize,
+                    StageStatus::Ok,
+                    "Application launch authorized",
+                );
+                let adapter = PlatformDesktopAdapter;
+                let pid = adapter.launch(application)?;
+                trace.record(
+                    LifecycleStage::Execute,
+                    StageStatus::Ok,
+                    format!("Spawned {} (PID {pid})", application.display_name()),
+                );
+                trace.record(
+                    LifecycleStage::Verify,
+                    StageStatus::Skipped,
+                    "Application readiness is not verified",
+                );
+                trace.record(LifecycleStage::Report, StageStatus::Ok, "Launch reported");
+                trace.print_summary();
                 println!(
                     "Started {} launcher process (PID {pid}). Application readiness is not verified.",
                     application.display_name()
                 );
             } else {
+                trace.record(
+                    LifecycleStage::Authorize,
+                    StageStatus::Denied,
+                    "Launch cancelled by user",
+                );
+                trace.print_summary();
                 println!("Launch cancelled.");
             }
         }
         Command::Navigate { url } => {
+            let mut trace = ExecutionTrace::new();
             let url = desktop::normalize_navigation_url(&url)?;
+            trace.record(
+                LifecycleStage::Accept,
+                StageStatus::Ok,
+                "Normalized HTTP(S) navigation request",
+            );
             let summary = format!("Open {url} in Firefox");
             if tool_config::authorize_tool(ToolId::BrowserNavigate, &summary, || {
                 confirm_navigation(&url)
             })? {
+                trace.record(
+                    LifecycleStage::Authorize,
+                    StageStatus::Ok,
+                    "Navigation authorized",
+                );
                 record_execution_result(
-                    execute_navigation(&url).await,
+                    execute_navigation(&url, &mut trace).await,
                     history::record_direct_navigation,
                     "Navigation completed, but local history could not be updated",
                     "Could not record the failed navigation in local history",
                 )?;
+                trace.record(
+                    LifecycleStage::Report,
+                    StageStatus::Ok,
+                    "Direct navigation reported",
+                );
+                trace.print_summary();
             } else {
+                trace.record(
+                    LifecycleStage::Authorize,
+                    StageStatus::Denied,
+                    "Navigation cancelled by user",
+                );
+                trace.print_summary();
                 history::record_direct_navigation(SkillRunOutcome::Cancelled)?;
                 println!("Navigation cancelled.");
             }
@@ -233,6 +293,12 @@ pub async fn run() -> Result<()> {
             if task.trim().is_empty() {
                 anyhow::bail!("Task must not be empty");
             }
+            let mut trace = ExecutionTrace::new();
+            trace.record(
+                LifecycleStage::Accept,
+                StageStatus::Ok,
+                "Accepted planning task",
+            );
             let docs = skills::load_active_skill_documents()?;
             let model = ModelClient::new(Settings::from_values(&cli.llama_url, &cli.model)?)?;
             let retrieved = skills::retrieve_skills(&task, &docs, Some(&model), 3).await;
@@ -241,8 +307,18 @@ pub async fn run() -> Result<()> {
                     .iter()
                     .map(|s| format!("{}@{}(score={:.2})", s.manifest.id, s.manifest.version, s.score))
                     .collect();
+                trace.record(
+                    LifecycleStage::RetrieveSkills,
+                    StageStatus::Ok,
+                    format!("Retrieved {} skill(s): {}", retrieved.len(), labels.join(", ")),
+                );
                 eprintln!("Retrieved skills: {}", labels.join(", "));
             } else {
+                trace.record(
+                    LifecycleStage::RetrieveSkills,
+                    StageStatus::Skipped,
+                    "No matching active skills found",
+                );
                 eprintln!("No active installed skills matched this task; planning with base rules only.");
             }
             let matched_ids: Vec<String> = retrieved
@@ -250,18 +326,35 @@ pub async fn run() -> Result<()> {
                 .map(|s| format!("{}@{}", s.manifest.id, s.manifest.version))
                 .collect();
             let plan = if let Some(question) = missing_required_input(&task) {
+                trace.record(
+                    LifecycleStage::Plan,
+                    StageStatus::Ok,
+                    "Requested clarification for missing required input",
+                );
                 Plan::needs_clarification(question)
             } else {
                 let proposal = model.plan(&task, &retrieved).await?;
                 validate_plan_for_task(&task, &proposal)?;
+                trace.record(
+                    LifecycleStage::Plan,
+                    StageStatus::Ok,
+                    "Generated and policy-validated structured plan",
+                );
                 Plan::from_response(proposal, matched_ids)
             };
+            trace.record(
+                LifecycleStage::Authorize,
+                StageStatus::Skipped,
+                "Planning-only mode; no actions authorized",
+            );
+            trace.record(LifecycleStage::Report, StageStatus::Ok, "Plan returned");
             println!(
                 "{}",
                 serde_json::to_string_pretty(&PlanOutput {
                     execution: "not_executed",
                     notice: "Planning only. ForgeOS did not interact with desktop applications.",
                     plan,
+                    trace,
                 })?
             );
         }
@@ -298,24 +391,47 @@ async fn run_navigation_skill(
     raw_url: &str,
     expected_identity: Option<(&str, &str)>,
 ) -> Result<()> {
+    let mut trace = ExecutionTrace::new();
     let (id, version, preconditions) = skills::validate_navigation_skill_file(path)?;
     if expected_identity.is_some_and(|(expected_id, expected_version)| {
         id != expected_id || version != expected_version
     }) {
         anyhow::bail!("Installed skill identity changed while it was being prepared to run");
     }
+    trace.record(
+        LifecycleStage::Accept,
+        StageStatus::Ok,
+        format!("Validated skill {id}@{version}"),
+    );
     let url = desktop::normalize_navigation_url(raw_url)?;
     let summary = format!("Run skill {id}@{version} to open {url} in Firefox");
     if tool_config::authorize_tool(ToolId::BrowserNavigate, &summary, || {
         confirm_skill_navigation(&id, &version, &preconditions, &url)
     })? {
+        trace.record(
+            LifecycleStage::Authorize,
+            StageStatus::Ok,
+            format!("Authorized skill {id}@{version}"),
+        );
         record_execution_result(
-            execute_navigation(&url).await,
+            execute_navigation(&url, &mut trace).await,
             |outcome| history::record_skill_run(&id, &version, outcome),
             "Skill navigation completed, but local history could not be updated",
             "Could not record the failed skill run in local history",
         )?;
+        trace.record(
+            LifecycleStage::Report,
+            StageStatus::Ok,
+            format!("Completed skill {id}@{version}"),
+        );
+        trace.print_summary();
     } else {
+        trace.record(
+            LifecycleStage::Authorize,
+            StageStatus::Denied,
+            format!("Cancelled skill {id}@{version}"),
+        );
+        trace.print_summary();
         history::record_skill_run(&id, &version, SkillRunOutcome::Cancelled)?;
         println!("Skill run cancelled.");
     }
@@ -362,8 +478,14 @@ fn confirm_skill_navigation(
     Ok(launch_confirmed(&response))
 }
 
-async fn execute_navigation(url: &str) -> Result<SkillRunOutcome> {
-    let pid = desktop::navigate(url)?;
+async fn execute_navigation(url: &str, trace: &mut ExecutionTrace) -> Result<SkillRunOutcome> {
+    let adapter = PlatformDesktopAdapter;
+    let pid = adapter.navigate(url)?;
+    trace.record(
+        LifecycleStage::Execute,
+        StageStatus::Ok,
+        format!("Spawned Firefox navigation process (PID {pid})"),
+    );
     let verify_summary = format!("Verify Firefox address bar matches {url}");
     if tool_config::authorize_tool(ToolId::UiObserve, &verify_summary, || {
         confirm_navigation_verification(url)
@@ -377,18 +499,33 @@ async fn execute_navigation(url: &str) -> Result<SkillRunOutcome> {
             })?;
         match verification {
             desktop::NavigationVerification::Verified => {
+                trace.record(
+                    LifecycleStage::Verify,
+                    StageStatus::Ok,
+                    "Firefox address bar exactly matched requested URL",
+                );
                 println!(
                     "Firefox's address bar exactly matches the requested URL; URL verification passed. No further actions were taken."
                 );
                 Ok(SkillRunOutcome::UrlVerified)
             }
             desktop::NavigationVerification::Mismatch => {
+                trace.record(
+                    LifecycleStage::Verify,
+                    StageStatus::Failed,
+                    "Firefox address bar did not match requested URL",
+                );
                 println!(
                     "Firefox's address bar did not match the requested URL; navigation is unverified. No further actions were taken."
                 );
                 Ok(SkillRunOutcome::UrlMismatch)
             }
             desktop::NavigationVerification::AddressBarNotFound => {
+                trace.record(
+                    LifecycleStage::Verify,
+                    StageStatus::Failed,
+                    "Firefox accessible address bar not found",
+                );
                 println!(
                     "Could not identify Firefox's accessible address bar; navigation is unverified. No further actions were taken."
                 );
@@ -396,6 +533,11 @@ async fn execute_navigation(url: &str) -> Result<SkillRunOutcome> {
             }
         }
     } else {
+        trace.record(
+            LifecycleStage::Verify,
+            StageStatus::Skipped,
+            "Verification declined by user",
+        );
         println!(
             "Spawned Firefox navigation process (PID {pid}). Verification was declined; no further actions were taken."
         );
@@ -574,6 +716,7 @@ struct PlanOutput {
     execution: &'static str,
     notice: &'static str,
     plan: Plan,
+    trace: ExecutionTrace,
 }
 
 #[cfg(test)]

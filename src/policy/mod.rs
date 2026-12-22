@@ -296,4 +296,13 @@ mod tests {
         }"#;
         assert!(serde_json::from_str::<PlanResponse>(response).is_err());
     }
+
+    #[test]
+    fn accepts_web_search_and_workspace_operations_only_with_matching_scope() {
+        assert!(validate_plan(&plan(Application::Web, Operation::WebSearch)).is_ok());
+        assert!(validate_plan(&plan(Application::Workspace, Operation::WorkspaceRead)).is_ok());
+        assert!(validate_plan(&plan(Application::Workspace, Operation::WorkspaceWrite)).is_ok());
+        assert!(validate_plan(&plan(Application::Firefox, Operation::WorkspaceWrite)).is_err());
+        assert!(validate_plan(&plan(Application::Workspace, Operation::WebSearch)).is_err());
+    }
 }

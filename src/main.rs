@@ -7,6 +7,7 @@ mod planning;
 mod policy;
 mod skills;
 mod storage;
+mod trace;
 
 use anyhow::Result;
 
