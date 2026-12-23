@@ -8,6 +8,7 @@ use atspi::{
     },
     proxy::accessible::ObjectRefExt,
     proxy::action::ActionProxy,
+    proxy::editable_text::EditableTextProxy,
     proxy::text::TextProxy,
     AccessibilityConnection, Event, FocusEvents, ObjectEvents, ObjectRefOwned, Role, State,
 };
@@ -44,6 +45,14 @@ pub async fn activate_button(target: LaunchTarget, name: &str) -> Result<()> {
     timeout(OBSERVATION_TIMEOUT, activate_button_inner(target, name))
         .await
         .context("AT-SPI button activation timed out after 10 seconds")?
+}
+
+pub async fn type_text(target: LaunchTarget, name: &str, text: &str) -> Result<()> {
+    crate::desktop::validate_accessible_text_entry_name(name)?;
+    crate::desktop::validate_ui_text(text)?;
+    timeout(OBSERVATION_TIMEOUT, type_text_inner(target, name, text))
+        .await
+        .context("AT-SPI text entry timed out after 10 seconds")?
 }
 
 pub async fn verify_navigation(expected_url: &str) -> Result<NavigationVerification> {
@@ -261,14 +270,14 @@ async fn activate_button_inner(target: LaunchTarget, expected_name: &str) -> Res
     let mut truncated = false;
 
     while let Some((reference, depth)) = pending.pop() {
-        if reference.is_null() {
-            continue;
-        }
         if inspected_nodes >= MAX_NODES {
             truncated = true;
             break;
         }
         inspected_nodes += 1;
+        if reference.is_null() {
+            continue;
+        }
 
         let proxy = reference
             .as_accessible_proxy(connection.connection())
@@ -404,6 +413,184 @@ async fn activate_button_inner(target: LaunchTarget, expected_name: &str) -> Res
         .context("Could not activate the selected button")?
     {
         bail!("The accessibility service declined the button click action");
+    }
+    Ok(())
+}
+
+async fn type_text_inner(target: LaunchTarget, expected_name: &str, text: &str) -> Result<()> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let (application_root, active_window) = resolve_active_window(&connection, target).await?;
+    let application_bus = application_root
+        .name_as_str()
+        .context("Selected application has no accessibility bus name")?;
+
+    let mut pending = vec![(active_window, 0usize)];
+    let mut candidates = Vec::new();
+    let mut inspected_nodes = 0usize;
+    let mut truncated = false;
+
+    while let Some((reference, depth)) = pending.pop() {
+        if inspected_nodes >= MAX_NODES {
+            truncated = true;
+            break;
+        }
+        inspected_nodes += 1;
+        if reference.is_null() {
+            continue;
+        }
+
+        let proxy = reference
+            .as_accessible_proxy(connection.connection())
+            .await
+            .context("Could not inspect an accessible UI element")?;
+        let role = proxy
+            .get_role()
+            .await
+            .context("Could not read an accessible UI element role")?;
+        if matches!(role, Role::DocumentWeb | Role::DocumentFrame) {
+            continue;
+        }
+        if role == Role::Entry {
+            let name = proxy
+                .name()
+                .await
+                .context("Could not read an accessible text-entry name")?;
+            if name == expected_name {
+                candidates.push(reference.clone());
+            }
+        }
+
+        let child_count = proxy
+            .child_count()
+            .await
+            .context("Could not count accessible UI element children")?
+            .max(0) as usize;
+        if depth >= MAX_DEPTH {
+            truncated |= child_count > 0;
+            continue;
+        }
+
+        let child_limit = child_count.min(MAX_CHILDREN_PER_NODE);
+        truncated |= child_count > child_limit;
+        let available = MAX_NODES.saturating_sub(inspected_nodes + pending.len());
+        truncated |= child_limit > available;
+        for index in (0..child_limit.min(available)).rev() {
+            let child = proxy
+                .get_child_at_index(index as i32)
+                .await
+                .with_context(|| format!("Could not access UI child {index}"))?;
+            if !child.is_null() {
+                pending.push((child, depth + 1));
+            }
+        }
+    }
+
+    if truncated {
+        bail!(
+            "Accessibility tree exceeded the bounded scan; refusing to guess which entry to fill"
+        );
+    }
+    if candidates.len() != 1 {
+        bail!(
+            "Expected exactly one text-entry field named {}; found {}; refusing to guess",
+            serde_json::to_string(expected_name)?,
+            candidates.len()
+        );
+    }
+
+    let entry = candidates.pop().expect("candidate count was checked");
+    if !belongs_to_active_window(
+        &connection,
+        &application_root,
+        application_bus,
+        entry.clone(),
+    )
+    .await?
+    {
+        bail!(
+            "The matched text-entry field is no longer in the selected application's active window"
+        );
+    }
+
+    let entry_proxy = entry
+        .as_accessible_proxy(connection.connection())
+        .await
+        .context("Could not recheck the selected text-entry field")?;
+    if entry_proxy
+        .get_role()
+        .await
+        .context("Could not recheck the selected text-entry field role")?
+        != Role::Entry
+        || entry_proxy
+            .name()
+            .await
+            .context("Could not recheck the selected text-entry field name")?
+            != expected_name
+    {
+        bail!("The selected text-entry field changed before input; refusing to continue");
+    }
+    let state = entry_proxy
+        .get_state()
+        .await
+        .context("Could not recheck the selected text-entry field state")?;
+    if !state.contains(State::Editable)
+        || !state.contains(State::Enabled)
+        || !state.contains(State::Sensitive)
+        || !state.contains(State::Visible)
+        || !state.contains(State::Showing)
+        || state.contains(State::MultiLine)
+    {
+        bail!(
+            "The selected text-entry field is not an enabled, visible, single-line editable field"
+        );
+    }
+
+    let destination = entry
+        .name_as_str()
+        .context("Selected text-entry field has no accessibility bus name")?;
+    let text_proxy = TextProxy::builder(connection.connection())
+        .destination(destination)?
+        .path(entry.path_as_str())?
+        .build()
+        .await
+        .context("Selected text-entry field does not expose accessible text")?;
+    let current_characters = text_proxy
+        .character_count()
+        .await
+        .context("Could not check whether the selected text-entry field is empty")?;
+    if current_characters != 0 {
+        bail!("Selected text-entry field is not empty; refusing to replace existing contents");
+    }
+
+    let editable_text_proxy = EditableTextProxy::builder(connection.connection())
+        .destination(destination)?
+        .path(entry.path_as_str())?
+        .build()
+        .await
+        .context("Selected text-entry field does not expose editable text")?;
+    if !editable_text_proxy
+        .set_text_contents(text)
+        .await
+        .context("Could not enter text into the selected field")?
+    {
+        bail!("The accessibility service declined the text-entry request");
+    }
+
+    let entered_characters = text_proxy
+        .character_count()
+        .await
+        .context("Could not verify text entered into the selected field")?;
+    if entered_characters < 0 || entered_characters as usize != text.chars().count() {
+        bail!("Text-entry verification found a different character count than the reviewed input");
+    }
+    let entered_text = text_proxy
+        .get_text(0, entered_characters)
+        .await
+        .context("Could not read back the entered text for verification")?;
+    if entered_text != text {
+        bail!("Text-entry verification did not match the reviewed input");
     }
     Ok(())
 }

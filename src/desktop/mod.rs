@@ -4,8 +4,17 @@ use clap::ValueEnum;
 pub const MAX_SEMANTIC_EVENTS: usize = 50;
 const MAX_NAVIGATION_URL_LENGTH: usize = 2048;
 const MAX_ACCESSIBLE_BUTTON_NAME_CHARS: usize = 160;
+const MAX_UI_TEXT_BYTES: usize = 4096;
 
 pub(crate) fn validate_accessible_button_name(name: &str) -> Result<()> {
+    validate_accessible_name(name, "Accessible button")
+}
+
+pub(crate) fn validate_accessible_text_entry_name(name: &str) -> Result<()> {
+    validate_accessible_name(name, "Accessible text-entry field")
+}
+
+fn validate_accessible_name(name: &str, description: &str) -> Result<()> {
     if name.trim().is_empty()
         || name.chars().count() > MAX_ACCESSIBLE_BUTTON_NAME_CHARS
         || name.chars().any(|character| {
@@ -21,7 +30,29 @@ pub(crate) fn validate_accessible_button_name(name: &str) -> Result<()> {
         })
     {
         bail!(
-            "Accessible button name must contain 1 to {MAX_ACCESSIBLE_BUTTON_NAME_CHARS} non-control characters"
+            "{description} name must contain 1 to {MAX_ACCESSIBLE_BUTTON_NAME_CHARS} non-control characters"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_ui_text(text: &str) -> Result<()> {
+    if text.is_empty()
+        || text.len() > MAX_UI_TEXT_BYTES
+        || text.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+    {
+        bail!(
+            "UI text must contain 1 to {MAX_UI_TEXT_BYTES} UTF-8 bytes and no control or bidirectional formatting characters"
         );
     }
     Ok(())
@@ -125,7 +156,7 @@ mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    activate_button, launch, navigate, observe, record_teaching, verify_navigation,
+    activate_button, launch, navigate, observe, record_teaching, type_text, verify_navigation,
     wait_for_active_window,
 };
 
@@ -163,6 +194,11 @@ pub async fn activate_button(_target: LaunchTarget, _name: &str) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
+pub async fn type_text(_target: LaunchTarget, _name: &str, _text: &str) -> Result<()> {
+    bail!("Accessible text entry is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
 pub async fn record_teaching(_target: LaunchTarget) -> Result<Option<Vec<SemanticEvent>>> {
     bail!("Desktop teaching capture is currently supported only on Linux")
 }
@@ -192,7 +228,10 @@ pub struct SemanticEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_navigation_url, validate_accessible_button_name};
+    use super::{
+        normalize_navigation_url, validate_accessible_button_name,
+        validate_accessible_text_entry_name, validate_ui_text, MAX_UI_TEXT_BYTES,
+    };
 
     #[test]
     fn normalizes_http_urls_and_rejects_non_web_or_credential_urls() {
@@ -226,5 +265,19 @@ mod tests {
         assert!(validate_accessible_button_name("Save\u{001b}[31m").is_err());
         assert!(validate_accessible_button_name("Save\u{202e}").is_err());
         assert!(validate_accessible_button_name(&"x".repeat(161)).is_err());
+    }
+
+    #[test]
+    fn accessible_text_names_and_input_text_are_bounded_and_printable() {
+        assert!(validate_accessible_text_entry_name("Search").is_ok());
+        assert!(validate_accessible_text_entry_name(" ").is_err());
+        assert!(validate_accessible_text_entry_name(&"x".repeat(161)).is_err());
+
+        assert!(validate_ui_text("reviewed query").is_ok());
+        assert!(validate_ui_text("").is_err());
+        assert!(validate_ui_text("line one\nline two").is_err());
+        assert!(validate_ui_text("safe\u{202e}text").is_err());
+        assert!(validate_ui_text(&"x".repeat(MAX_UI_TEXT_BYTES)).is_ok());
+        assert!(validate_ui_text(&"x".repeat(MAX_UI_TEXT_BYTES + 1)).is_err());
     }
 }

@@ -48,6 +48,9 @@ pub fn validate_executable_manifest(manifest: &SkillManifest) -> Result<()> {
             SkillOperation::UiActivate => {
                 let _ = parse_button_target(step)?;
             }
+            SkillOperation::UiTypeText => {
+                let _ = parse_text_entry_target(step)?;
+            }
             SkillOperation::WorkspaceRead => {
                 let _ = parse_workspace_read_path(step)?;
             }
@@ -56,8 +59,7 @@ pub fn validate_executable_manifest(manifest: &SkillManifest) -> Result<()> {
             }
             SkillOperation::BrowserNavigate => {}
             SkillOperation::TaskVerify => {}
-            SkillOperation::UiTypeText
-            | SkillOperation::DocumentCreate
+            SkillOperation::DocumentCreate
             | SkillOperation::DocumentEdit
             | SkillOperation::WebSearch => {
                 bail!(
@@ -201,6 +203,18 @@ where
                     ),
                 )
             }
+            SkillOperation::UiTypeText => {
+                let (target, name, text) = parse_text_entry_target(step)?;
+                (
+                    ToolId::UiTypeText,
+                    format!(
+                        "Enter reviewed text {} into the unique empty text-entry field {} in {}",
+                        serde_json::to_string(text)?,
+                        serde_json::to_string(name)?,
+                        target.display_name()
+                    ),
+                )
+            }
             SkillOperation::TaskVerify => {
                 completed_steps += 1;
                 trace.record(
@@ -213,15 +227,32 @@ where
             _ => unreachable!("validated by validate_executable_manifest"),
         };
 
-        if step.operation == SkillOperation::UiActivate {
-            let (_, name) = parse_button_target(step)?;
-            let observation_summary = format!(
-                "Inspect accessible names and roles in the selected application to identify button {}",
-                serde_json::to_string(name)?
-            );
+        if matches!(
+            step.operation,
+            SkillOperation::UiActivate | SkillOperation::UiTypeText
+        ) {
+            let mut observation_step = step.clone();
+            observation_step.operation = SkillOperation::UiObserve;
+            let observation_summary = match step.operation {
+                SkillOperation::UiActivate => {
+                    let (_, name) = parse_button_target(step)?;
+                    format!(
+                        "Inspect accessible names and roles in the selected application to identify button {}",
+                        serde_json::to_string(name)?
+                    )
+                }
+                SkillOperation::UiTypeText => {
+                    let (_, name, _) = parse_text_entry_target(step)?;
+                    format!(
+                        "Inspect accessible names and roles in the selected application to identify text-entry field {}",
+                        serde_json::to_string(name)?
+                    )
+                }
+                _ => unreachable!(),
+            };
             let observation_authorized =
                 tool_config::authorize_tool(ToolId::UiObserve, &observation_summary, || {
-                    confirm_step_fn(step, &observation_summary)
+                    confirm_step_fn(&observation_step, &observation_summary)
                 })?;
             if !observation_authorized {
                 trace.record(
@@ -330,6 +361,17 @@ where
                     desktop::activate_button(target, name).await.map(|()| {
                         format!(
                             "Activated unique enabled button {} in {}",
+                            serde_json::to_string(name).expect("serializing a string cannot fail"),
+                            target.display_name()
+                        )
+                    })
+                }
+                SkillOperation::UiTypeText => {
+                    let (target, name, text) = parse_text_entry_target(step)?;
+                    desktop::type_text(target, name, text).await.map(|()| {
+                        format!(
+                            "Entered and verified {} UTF-8 bytes in text-entry field {} in {}",
+                            text.len(),
                             serde_json::to_string(name).expect("serializing a string cannot fail"),
                             target.display_name()
                         )
@@ -500,6 +542,62 @@ fn parse_button_target(step: &SkillStep) -> Result<(LaunchTarget, &str)> {
     desktop::validate_accessible_button_name(name)
         .with_context(|| format!("Step '{}' has an invalid accessible button name", step.id))?;
     Ok((target, name))
+}
+
+fn parse_text_entry_target(step: &SkillStep) -> Result<(LaunchTarget, &str, &str)> {
+    if step.parameters.len() != 3 {
+        bail!(
+            "Step '{}' must use only 'application', 'name', and 'text' parameters",
+            step.id
+        );
+    }
+    let application = step
+        .parameters
+        .get("application")
+        .and_then(|value| value.as_str())
+        .with_context(|| {
+            format!(
+                "Step '{}' requires an 'application' string parameter",
+                step.id
+            )
+        })?;
+    let target = match application {
+        "firefox" => LaunchTarget::Firefox,
+        "libreoffice-writer" => LaunchTarget::Writer,
+        other => bail!(
+            "Unsupported text-entry target '{other}' in step '{}'",
+            step.id
+        ),
+    };
+    let name = step
+        .parameters
+        .get("name")
+        .and_then(|value| value.as_str())
+        .with_context(|| {
+            format!(
+                "Step '{}' requires an exact accessible text-entry 'name'",
+                step.id
+            )
+        })?;
+    desktop::validate_accessible_text_entry_name(name).with_context(|| {
+        format!(
+            "Step '{}' has an invalid accessible text-entry name",
+            step.id
+        )
+    })?;
+    let text = step
+        .parameters
+        .get("text")
+        .and_then(|value| value.as_str())
+        .with_context(|| {
+            format!(
+                "Step '{}' requires a reviewed 'text' string parameter",
+                step.id
+            )
+        })?;
+    desktop::validate_ui_text(text)
+        .with_context(|| format!("Step '{}' has invalid text-entry contents", step.id))?;
+    Ok((target, name, text))
 }
 
 fn parse_workspace_read_path(step: &SkillStep) -> Result<&str> {

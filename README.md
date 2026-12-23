@@ -359,7 +359,7 @@ The first implementation milestone should be the local Rust execution and verifi
 
 ## Current CLI prototype
 
-The Rust CLI checks the configured model server, lists planned capabilities, requests a structured task plan, launches allow-listed applications after confirmation, supports consent-gated observation and teaching traces, and can open a user-supplied URL in Firefox after confirmation. Direct skill manifests support a small set of bounded operations, including a narrowly scoped accessible-button activation. Model-generated plans and teaching traces still do not execute; general UI interaction and typing remain unavailable.
+The Rust CLI checks the configured model server, lists planned capabilities, requests a structured task plan, launches allow-listed applications after confirmation, supports consent-gated observation and teaching traces, and can open a user-supplied URL in Firefox after confirmation. Direct skill manifests support a small set of bounded operations, including narrowly scoped accessible-button activation and text entry. Model-generated plans and teaching traces still do not execute; general UI automation remains unavailable.
 
 Copy `.env.example` to `.env` for local model configuration. Keep `.env` private; it is ignored by Git. Then run:
 
@@ -367,6 +367,7 @@ Copy `.env.example` to `.env` for local model configuration. Keep `.env` private
 cargo run -- check-model
 cargo run -- policy status
 cargo run -- policy set ui.activate ask
+cargo run -- policy set ui.type_text ask
 cargo run -- validate-skill ./my-skill.json
 cargo run -- install-skill ./my-skill.json
 cargo run -- activate-skill browser.open-url 1.0.0
@@ -396,7 +397,7 @@ Teaching also requires explicit consent. It records only target-app focus, state
 
 `validate-skill` checks a Version 1 manifest's structure and safety constraints only; it does not install or run the skill. User-authored manifests and teaching traces remain separate, and teaching traces remain non-executable.
 
-`run-skill` accepts supported operations including allow-listed application launch, bounded observation, exact-name button activation, browser navigation, and bounded workspace reads or new-file writes. Browser navigation requires the `task.url` input reference and exact URL verification; other skills can omit a URL. The runner displays the validated skill ID, declared preconditions, and each action; the user must confirm the preconditions. Observation and activation require their respective tool policies, and button activation is disabled by default (`cargo run -- policy set ui.activate ask` enables per-action approval). It considers only a unique visible enabled button in the selected app's active window, skips Firefox page content, and supports only its accessibility `click` action; the step cannot retry automatically. Workspace writes are limited to new files in the workspace root and never overwrite existing files.
+`run-skill` accepts supported operations including allow-listed application launch, bounded observation, exact-name button activation, reviewed text entry into a uniquely named empty accessible field, browser navigation, and bounded workspace reads or new-file writes. Browser navigation requires the `task.url` input reference and exact URL verification; other skills can omit a URL. The runner displays the validated skill ID, declared preconditions, and each action; the user must confirm the preconditions. Observation, activation, and text entry require their respective tool policies; activation and text entry are disabled by default (`cargo run -- policy set ui.activate ask` and `cargo run -- policy set ui.type_text ask` enable per-action approval). Text entry also requires observation authorization, accepts only bounded single-line text, refuses non-empty or ambiguous fields, skips Firefox page content, verifies exact readback, and cannot retry. Button activation considers only a unique visible enabled button in the selected app's active window and supports only its accessibility `click` action; it cannot retry. Workspace writes are limited to new files in the workspace root and never overwrite existing files.
 
 `install-skill` currently saves only the supported Firefox navigation workflow in the private local skill registry; the installer refuses to overwrite an existing `ID@version`, so an update requires a new version. The first installed version is active by default; newer versions remain inactive until selected. `activate-skill` switches the active version for `run-task`, and `rollback-skill` swaps back to the previously active version. `list-installed-skills` revalidates and shows active state. `run-installed-skill` selects an exact ID and version and retains the same per-run action confirmation and separate verification consent. Broader natural-language matching and installing the other directly executable operations remain future work.
 

@@ -458,6 +458,42 @@ fn validate_operation_compatibility(manifest: &SkillManifest, step: &SkillStep) 
                 bail!("ui.activate steps must not retry automatically");
             }
         }
+        SkillOperation::UiTypeText => {
+            if step.parameters.len() != 3 {
+                bail!("ui.type_text must use only 'application', 'name', and 'text' parameters");
+            }
+            let application = step
+                .parameters
+                .get("application")
+                .and_then(Value::as_str)
+                .context("ui.type_text requires an 'application' string parameter")?;
+            if !matches!(application, "firefox" | "libreoffice-writer")
+                || !manifest
+                    .applications
+                    .iter()
+                    .any(|declared| declared == application)
+            {
+                bail!("ui.type_text target must be an allow-listed, declared desktop application");
+            }
+            let name = step
+                .parameters
+                .get("name")
+                .and_then(Value::as_str)
+                .context("ui.type_text requires an exact accessible text-entry 'name'")?;
+            crate::desktop::validate_accessible_text_entry_name(name)?;
+            let text = step
+                .parameters
+                .get("text")
+                .and_then(Value::as_str)
+                .context("ui.type_text requires a reviewed 'text' string parameter")?;
+            crate::desktop::validate_ui_text(text)?;
+            if !manifest.capabilities.contains(&SkillCapability::UiObserve) {
+                bail!("ui.type_text also requires the declared 'ui.observe' capability");
+            }
+            if step.max_retries != 0 {
+                bail!("ui.type_text steps must not retry automatically");
+            }
+        }
         SkillOperation::WorkspaceRead => {
             if step.parameters.len() != 1 {
                 bail!("workspace.read must use only a relative 'path' parameter");
@@ -488,10 +524,7 @@ fn validate_operation_compatibility(manifest: &SkillManifest, step: &SkillStep) 
                 bail!("workspace.write steps must not retry automatically");
             }
         }
-        SkillOperation::UiObserve
-        | SkillOperation::UiTypeText
-        | SkillOperation::WebSearch
-        | SkillOperation::TaskVerify => {}
+        SkillOperation::UiObserve | SkillOperation::WebSearch | SkillOperation::TaskVerify => {}
     }
     Ok(())
 }
@@ -701,6 +734,40 @@ mod tests {
 
         manifest["steps"][0]["max_retries"] = json!(0);
         manifest["steps"][0]["parameters"]["application"] = json!("writer");
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+    }
+
+    #[test]
+    fn ui_type_text_requires_declared_observation_and_bounded_text() {
+        let mut manifest = valid_manifest();
+        manifest["applications"] = json!(["firefox"]);
+        manifest["capabilities"] = json!(["ui.type_text", "ui.observe"]);
+        manifest["steps"][0] = json!({
+            "id": "fill-search",
+            "operation": "ui.type_text",
+            "parameters": {
+                "application": "firefox",
+                "name": "Search",
+                "text": "reviewed query"
+            },
+            "max_retries": 0
+        });
+        manifest["verification"][0] = json!({
+            "id": "search-file",
+            "condition": "file_exists",
+            "parameters": {"path": "/tmp/search-result.txt"}
+        });
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_ok());
+
+        manifest["capabilities"] = json!(["ui.type_text"]);
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["capabilities"] = json!(["ui.type_text", "ui.observe"]);
+        manifest["steps"][0]["max_retries"] = json!(1);
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["steps"][0]["max_retries"] = json!(0);
+        manifest["steps"][0]["parameters"]["text"] = json!("line one\nline two");
         assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
     }
 

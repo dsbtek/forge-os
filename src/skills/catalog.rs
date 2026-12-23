@@ -29,8 +29,9 @@ pub fn catalog() -> Vec<SkillInfo> {
         },
         SkillInfo {
             operation: Operation::UiTypeText,
-            description: "Propose entering task-provided or reviewed text",
-            implemented: false,
+            description:
+                "Enter reviewed text into one uniquely named, empty, single-line accessible field",
+            implemented: true,
         },
         SkillInfo {
             operation: Operation::BrowserNavigate,

@@ -429,6 +429,87 @@ fn eval_ui_activate_is_policy_gated_and_requires_separate_inspection_consent() {
 }
 
 #[test]
+fn eval_ui_type_text_is_policy_gated_and_requires_separate_inspection_consent() {
+    let xdg = isolated_xdg_dir();
+    let workspace = xdg.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let manifest = json!({
+        "format_version": 1,
+        "id": "firefox.fill-search",
+        "version": "1.0.0",
+        "name": "Fill a Firefox search field",
+        "description": "Enter reviewed text into one empty accessible field.",
+        "platforms": ["linux"],
+        "applications": ["firefox"],
+        "preconditions": ["Firefox is open and the intended window is active."],
+        "capabilities": ["ui.type_text", "ui.observe"],
+        "steps": [{
+            "id": "fill-search",
+            "operation": "ui.type_text",
+            "parameters": {
+                "application": "firefox",
+                "name": "Search",
+                "text": "reviewed query"
+            },
+            "max_retries": 0
+        }],
+        "verification": [{
+            "id": "search-file",
+            "condition": "file_exists",
+            "parameters": {"path": workspace.join("search-result.txt").to_str().unwrap()}
+        }],
+        "limitations": ["Types only into one uniquely named empty entry."]
+    });
+    let manifest_path = write_json(&xdg, "ui-type-text.json", &manifest);
+    let args = ["run-skill", manifest_path.to_str().unwrap()];
+
+    let default_denied = run_cli_in_workspace(&xdg, &workspace, &args, "y\ny\n");
+    assert!(!default_denied.status.success());
+    assert!(String::from_utf8_lossy(&default_denied.stderr).contains("ui.type_text"));
+
+    let policy_dir = xdg.join("forgeos");
+    fs::create_dir_all(&policy_dir).unwrap();
+    let policy_path = policy_dir.join("tool-policy.json");
+    fs::write(
+        &policy_path,
+        br#"{"format_version":1,"tools":{"ui.type_text":"ask","ui.observe":"ask"}}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let inspection_declined = run_cli_in_workspace(&xdg, &workspace, &args, "y\nn\n");
+    assert!(
+        inspection_declined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspection_declined.stderr)
+    );
+    let inspection_stderr = String::from_utf8_lossy(&inspection_declined.stderr);
+    assert!(inspection_stderr.contains("Inspect accessible names and roles"));
+    assert!(inspection_stderr.contains("Authorize step 'fill-search' (ui.observe)"));
+    assert!(!inspection_stderr.contains("Authorize step 'fill-search' (ui.type_text)"));
+    assert!(String::from_utf8_lossy(&inspection_declined.stdout).contains("Cancelled"));
+
+    let declined = run_cli_in_workspace(&xdg, &workspace, &args, "y\ny\nn\n");
+    assert!(
+        declined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&declined.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&declined.stderr);
+    assert!(stderr.contains("Inspect accessible names and roles"));
+    assert!(stderr.contains("Authorize step 'fill-search' (ui.observe)"));
+    assert!(stderr.contains("Authorize step 'fill-search' (ui.type_text)"));
+    assert!(stderr.contains(r#""reviewed query""#));
+    assert!(String::from_utf8_lossy(&declined.stdout).contains("Cancelled"));
+
+    fs::remove_dir_all(xdg).unwrap();
+}
+
+#[test]
 fn eval_policy_defaults_and_history_retention() {
     let xdg = isolated_xdg_dir();
 
