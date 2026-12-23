@@ -31,6 +31,10 @@ const MAX_APP_WINDOWS: usize = 16;
 const MAX_NAME_CHARS: usize = 160;
 const MAX_ANCESTOR_DEPTH: usize = 32;
 const MAX_NAVIGATION_TEXT_CHARS: usize = 2048;
+const MAX_DOCUMENT_TEXT_CHARS: usize = 64 * 1024;
+const MAX_DOCUMENT_SCAN_NODES: usize = 256;
+const MAX_DOCUMENT_SCAN_DEPTH: usize = 8;
+const MAX_DOCUMENT_SCAN_CHILDREN: usize = 32;
 const MAX_TEACHING_SECONDS: u64 = 10 * 60;
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -71,6 +75,18 @@ pub async fn verify_navigation_origin(expected_url: &str) -> Result<NavigationVe
     )
     .await
     .context("Firefox URL-origin verification timed out after 10 seconds")?
+}
+
+pub async fn verify_document_text_contains(
+    expected_text: &str,
+) -> Result<crate::desktop::DocumentTextVerification> {
+    crate::desktop::validate_document_text_match(expected_text)?;
+    timeout(
+        OBSERVATION_TIMEOUT,
+        verify_document_text_contains_inner(expected_text),
+    )
+    .await
+    .context("Writer document-text verification timed out after 10 seconds")?
 }
 
 pub async fn verify_window_title(target: LaunchTarget, expected_title: &str) -> Result<bool> {
@@ -222,6 +238,127 @@ async fn verify_window_title_inner(target: LaunchTarget, expected_title: &str) -
         &actual_title,
         expected_title,
     ))
+}
+
+async fn verify_document_text_contains_inner(
+    expected_text: &str,
+) -> Result<crate::desktop::DocumentTextVerification> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let (application_root, active_window) =
+        resolve_active_window(&connection, LaunchTarget::Writer)
+            .await
+            .context("Could not identify the active LibreOffice Writer window")?;
+    let application_bus = application_root
+        .name_as_str()
+        .context("Selected application has no accessibility bus name")?;
+
+    let mut pending = vec![(active_window, 0usize)];
+    let mut document_text_nodes = Vec::new();
+    let mut inspected_nodes = 0usize;
+    let mut truncated = false;
+
+    while let Some((reference, depth)) = pending.pop() {
+        if inspected_nodes >= MAX_DOCUMENT_SCAN_NODES {
+            truncated = true;
+            break;
+        }
+        inspected_nodes += 1;
+        if reference.is_null() {
+            continue;
+        }
+        let proxy = reference
+            .as_accessible_proxy(connection.connection())
+            .await
+            .context("Could not inspect a Writer UI element")?;
+        let role = proxy
+            .get_role()
+            .await
+            .context("Could not read a Writer UI element role")?;
+        if role == Role::DocumentText {
+            document_text_nodes.push(reference);
+            continue;
+        }
+        if matches!(role, Role::DocumentWeb | Role::DocumentFrame) {
+            continue;
+        }
+
+        let child_count = proxy
+            .child_count()
+            .await
+            .context("Could not count Writer UI element children")?
+            .max(0) as usize;
+        if depth >= MAX_DOCUMENT_SCAN_DEPTH {
+            truncated |= child_count > 0;
+            continue;
+        }
+        let child_limit = child_count.min(MAX_DOCUMENT_SCAN_CHILDREN);
+        truncated |= child_count > child_limit;
+        let available = MAX_DOCUMENT_SCAN_NODES.saturating_sub(inspected_nodes + pending.len());
+        truncated |= child_limit > available;
+        for index in (0..child_limit.min(available)).rev() {
+            let child = proxy
+                .get_child_at_index(index as i32)
+                .await
+                .with_context(|| format!("Could not access Writer UI child {index}"))?;
+            if !child.is_null() {
+                pending.push((child, depth + 1));
+            }
+        }
+    }
+
+    if truncated {
+        bail!("Writer accessibility tree exceeded the bounded scan; refusing to guess which document to verify");
+    }
+    if document_text_nodes.is_empty() {
+        return Ok(crate::desktop::DocumentTextVerification::DocumentTextNotFound);
+    }
+    if document_text_nodes.len() != 1 {
+        bail!("Expected exactly one accessible Writer document text node; found {}; refusing to guess", document_text_nodes.len());
+    }
+
+    let document_text = document_text_nodes
+        .pop()
+        .expect("candidate count was checked");
+    if !belongs_to_active_window(
+        &connection,
+        &application_root,
+        application_bus,
+        document_text.clone(),
+    )
+    .await?
+    {
+        bail!("The matched Writer document text is no longer in the selected active window");
+    }
+    let destination = document_text
+        .name_as_str()
+        .context("Writer document text has no accessibility bus name")?;
+    let text_proxy = TextProxy::builder(connection.connection())
+        .destination(destination)?
+        .path(document_text.path_as_str())?
+        .build()
+        .await
+        .context("Could not access Writer document text")?;
+    let character_count = text_proxy
+        .character_count()
+        .await
+        .context("Could not count Writer document characters")?;
+    if character_count < 0 {
+        bail!("Writer reported a negative document character count");
+    }
+    if character_count as usize > MAX_DOCUMENT_TEXT_CHARS {
+        bail!("Writer document exceeds the {MAX_DOCUMENT_TEXT_CHARS}-character verification limit");
+    }
+    let document_text = text_proxy
+        .get_text(0, character_count)
+        .await
+        .context("Could not read bounded Writer document text")?;
+    Ok(if document_text_matches(&document_text, expected_text) {
+        crate::desktop::DocumentTextVerification::Match
+    } else {
+        crate::desktop::DocumentTextVerification::Mismatch
+    })
 }
 
 async fn observe_inner(target: LaunchTarget) -> Result<Observation> {
@@ -1058,11 +1195,15 @@ fn navigation_url_matches(expected_url: &str, observed_text: &str) -> bool {
         .is_ok_and(|normalized| normalized == expected_url)
 }
 
+fn document_text_matches(document_text: &str, expected_text: &str) -> bool {
+    document_text.contains(expected_text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_name, is_firefox_address_bar, navigation_url_matches, parse_teaching_command,
-        target_matches_name, TeachingCommand, MAX_NAME_CHARS,
+        bounded_name, document_text_matches, is_firefox_address_bar, navigation_url_matches,
+        parse_teaching_command, target_matches_name, TeachingCommand, MAX_NAME_CHARS,
     };
     use crate::desktop::LaunchTarget;
     use atspi::Role;
@@ -1117,6 +1258,18 @@ mod tests {
         assert!(!navigation_url_matches(
             "https://example.com/path",
             "Search the web"
+        ));
+    }
+
+    #[test]
+    fn document_text_verification_matches_only_the_reviewed_phrase() {
+        assert!(document_text_matches(
+            "Meeting notes: decision confirmed — next steps assigned.",
+            "decision confirmed"
+        ));
+        assert!(!document_text_matches(
+            "Meeting notes: decision confirmed — next steps assigned.",
+            "decisions confirmed"
         ));
     }
 

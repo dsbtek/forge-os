@@ -366,6 +366,9 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
         if verification.condition == VerificationCondition::UrlOriginMatches {
             validate_url_origin_verification(manifest, verification)?;
         }
+        if verification.condition == VerificationCondition::DocumentTextContains {
+            validate_document_text_verification(manifest, verification)?;
+        }
     }
     if manifest
         .steps
@@ -443,6 +446,37 @@ fn validate_url_origin_verification(
     }
     if !manifest.capabilities.contains(&SkillCapability::UiObserve) {
         bail!("url_origin_matches requires the declared 'ui.observe' capability");
+    }
+    Ok(())
+}
+
+fn validate_document_text_verification(
+    manifest: &SkillManifest,
+    verification: &SkillVerification,
+) -> Result<()> {
+    if verification.parameters.len() != 2 {
+        bail!("document_text_contains must use only 'application' and 'text' parameters");
+    }
+    if verification
+        .parameters
+        .get("application")
+        .and_then(Value::as_str)
+        != Some("libreoffice-writer")
+        || !manifest
+            .applications
+            .iter()
+            .any(|application| application == "libreoffice-writer")
+    {
+        bail!("document_text_contains requires a declared LibreOffice Writer application");
+    }
+    let expected_text = verification
+        .parameters
+        .get("text")
+        .and_then(Value::as_str)
+        .context("document_text_contains requires an expected 'text' string parameter")?;
+    crate::desktop::validate_document_text_match(expected_text)?;
+    if !manifest.capabilities.contains(&SkillCapability::UiObserve) {
+        bail!("document_text_contains requires the declared 'ui.observe' capability");
     }
     Ok(())
 }
@@ -786,6 +820,54 @@ mod tests {
 
         manifest["capabilities"] = json!(["ui.observe"]);
         manifest["applications"] = json!(["libreoffice-writer"]);
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+    }
+
+    #[test]
+    fn document_text_verification_requires_writer_observation_and_bounded_text() {
+        let mut manifest = valid_manifest();
+        manifest["applications"] = json!(["libreoffice-writer"]);
+        manifest["capabilities"] = json!(["ui.observe"]);
+        manifest["steps"][0] = json!({
+            "id": "verify-document",
+            "operation": "task.verify",
+            "parameters": {},
+            "max_retries": 0
+        });
+        manifest["verification"][0] = json!({
+            "id": "document-text",
+            "condition": "document_text_contains",
+            "parameters": {
+                "application": "libreoffice-writer",
+                "text": "reviewed phrase"
+            }
+        });
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_ok());
+
+        manifest["verification"][0]["parameters"]["extra"] = json!(true);
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["verification"][0]["parameters"] = json!({
+            "application": "libreoffice-writer",
+            "text": "x".repeat(513)
+        });
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["verification"][0]["parameters"] = json!({
+            "application": "firefox",
+            "text": "reviewed phrase"
+        });
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["verification"][0]["parameters"] = json!({
+            "application": "libreoffice-writer",
+            "text": "reviewed phrase"
+        });
+        manifest["applications"] = json!(["firefox"]);
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["applications"] = json!(["libreoffice-writer"]);
+        manifest["capabilities"] = json!(["app.launch"]);
         assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
     }
 

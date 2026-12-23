@@ -75,14 +75,8 @@ pub fn validate_executable_manifest(manifest: &SkillManifest) -> Result<()> {
             VerificationCondition::UrlExactMatches
             | VerificationCondition::UrlOriginMatches
             | VerificationCondition::FileExists
-            | VerificationCondition::WindowTitleMatches => {}
-            VerificationCondition::DocumentTextContains => {
-                bail!(
-                    "Skill verification '{}' uses condition {:?}, which is not yet executable by the runtime",
-                    check.id,
-                    check.condition
-                );
-            }
+            | VerificationCondition::WindowTitleMatches
+            | VerificationCondition::DocumentTextContains => {}
         }
     }
     Ok(())
@@ -426,6 +420,7 @@ where
     let mut all_verified = true;
     let mut any_skipped = false;
     let mut any_url_verified = false;
+    let mut any_url_mismatch = false;
     for check in &manifest.verification {
         let outcome =
             verification::run_check(check, normalized_url.as_deref(), &confirm_verify_fn).await?;
@@ -442,13 +437,18 @@ where
             }
             CheckStatus::Failed => {
                 all_verified = false;
+                any_url_mismatch |= check.condition == VerificationCondition::UrlExactMatches;
                 trace.record(LifecycleStage::Verify, StageStatus::Failed, outcome.detail);
             }
         }
     }
 
     let final_outcome = if !all_verified {
-        SkillRunOutcome::UrlMismatch
+        if any_url_mismatch {
+            SkillRunOutcome::UrlMismatch
+        } else {
+            SkillRunOutcome::Failed
+        }
     } else if any_skipped {
         SkillRunOutcome::VerificationDeclined
     } else if any_url_verified && total_steps == 1 {

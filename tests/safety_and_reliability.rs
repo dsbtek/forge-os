@@ -578,6 +578,75 @@ fn eval_window_title_verification_requires_observation_consent() {
 }
 
 #[test]
+fn eval_document_text_verification_requires_observation_consent() {
+    let xdg = isolated_xdg_dir();
+    let workspace = xdg.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let expected_text = "reviewed phrase";
+    let manifest = json!({
+        "format_version": 1,
+        "id": "writer.verify-document-text",
+        "version": "1.0.0",
+        "name": "Verify Writer document text",
+        "description": "Check that a reviewed phrase occurs in the active Writer document.",
+        "platforms": ["linux"],
+        "applications": ["libreoffice-writer"],
+        "preconditions": ["The intended Writer document is active."],
+        "capabilities": ["ui.observe"],
+        "steps": [{
+            "id": "verify-document",
+            "operation": "task.verify",
+            "parameters": {},
+            "max_retries": 0
+        }],
+        "verification": [{
+            "id": "document-text",
+            "condition": "document_text_contains",
+            "parameters": {
+                "application": "libreoffice-writer",
+                "text": expected_text
+            }
+        }],
+        "limitations": ["Reads bounded active-document text only after observation consent."]
+    });
+    let manifest_path = write_json(&xdg, "document-text.json", &manifest);
+    let policy_dir = xdg.join("forgeos");
+    fs::create_dir_all(&policy_dir).unwrap();
+    let policy_path = policy_dir.join("tool-policy.json");
+    fs::write(
+        &policy_path,
+        br#"{"format_version":1,"tools":{"ui.observe":"ask"}}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let declined = run_cli_in_workspace(
+        &xdg,
+        &workspace,
+        &["run-skill", manifest_path.to_str().unwrap()],
+        "y\nn\n",
+    );
+    assert!(
+        declined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&declined.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&declined.stderr);
+    assert!(stderr.contains("Verify active LibreOffice Writer document contains"));
+    assert!(stderr.contains(r#""reviewed phrase""#));
+    assert!(stderr.contains("Read bounded accessibility state"));
+    let stdout = String::from_utf8_lossy(&declined.stdout);
+    assert!(stdout.contains("VerificationDeclined"));
+    assert!(!stdout.contains("private document contents"));
+
+    fs::remove_dir_all(xdg).unwrap();
+}
+
+#[test]
 fn eval_url_origin_verification_requires_observation_consent_and_hides_url_details() {
     let xdg = isolated_xdg_dir();
     let workspace = xdg.join("workspace");

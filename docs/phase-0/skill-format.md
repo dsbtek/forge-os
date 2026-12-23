@@ -101,6 +101,8 @@ The runtime also supports `window_title_matches` for one declared Firefox or Lib
 
 The runtime supports `url_origin_matches` for a declared Firefox application using exactly `{"url_ref":"task.url"}` and the `ui.observe` capability. It compares scheme, host, and effective port from the bounded address-bar value, ignoring path, query, and fragment; navigation workflows must still include exact URL verification.
 
+The runtime supports `document_text_contains` for the active LibreOffice Writer document using exactly `{"application":"libreoffice-writer","text":"..."}` and the `ui.observe` capability. The expected text is limited to 512 characters; the runtime scans a bounded active-window accessibility tree, reads only one uniquely identified document-text node up to 64 Ki characters, and reports only whether the expected text occurs. The check requires `ui.observe` policy authorization and separate observation consent; unavailable, ambiguous, or oversized document text is not treated as verified.
+
 ## Validation and execution rules
 
 - Reject unknown fields and unsupported operations; do not ignore them.

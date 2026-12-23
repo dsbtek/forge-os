@@ -151,10 +151,40 @@ where
             verify_regular_file_exists(&verification.id, Path::new(path))
         }
         VerificationCondition::DocumentTextContains => {
-            bail!(
-                "Verification condition {:?} is not implemented by the current runtime",
-                verification.condition
+            let expected_text = parse_document_text_verification(verification)?;
+            let summary = format!(
+                "Verify active LibreOffice Writer document contains {}",
+                serde_json::to_string(expected_text)?
             );
+            let authorized = tool_config::authorize_tool(ToolId::UiObserve, &summary, || {
+                confirm_observation_fn(&summary)
+            })?;
+            if !authorized {
+                return Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Skipped,
+                    detail: "Document-text verification declined by user".to_owned(),
+                });
+            }
+            match desktop::verify_document_text_contains(expected_text).await? {
+                desktop::DocumentTextVerification::Match => Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Verified,
+                    detail: "Active LibreOffice Writer document contains the expected text"
+                        .to_owned(),
+                }),
+                desktop::DocumentTextVerification::Mismatch => Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Failed,
+                    detail: "Active LibreOffice Writer document does not contain the expected text"
+                        .to_owned(),
+                }),
+                desktop::DocumentTextVerification::DocumentTextNotFound => Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Failed,
+                    detail: "LibreOffice Writer document text could not be identified".to_owned(),
+                }),
+            }
         }
     }
 }
@@ -182,6 +212,25 @@ fn parse_window_title_verification(
         .context("window_title_matches requires an expected 'title' string parameter")?;
     desktop::validate_window_title(expected_title)?;
     Ok((target, expected_title))
+}
+
+fn parse_document_text_verification(verification: &SkillVerification) -> Result<&str> {
+    if verification.parameters.len() != 2
+        || verification
+            .parameters
+            .get("application")
+            .and_then(|value| value.as_str())
+            != Some("libreoffice-writer")
+    {
+        bail!("document_text_contains must use only 'application': 'libreoffice-writer' and 'text' parameters");
+    }
+    let expected_text = verification
+        .parameters
+        .get("text")
+        .and_then(|value| value.as_str())
+        .context("document_text_contains requires an expected 'text' string parameter")?;
+    desktop::validate_document_text_match(expected_text)?;
+    Ok(expected_text)
 }
 
 fn verify_regular_file_exists(id: &str, path: &Path) -> Result<CheckOutcome> {

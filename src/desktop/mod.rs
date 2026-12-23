@@ -5,6 +5,7 @@ pub const MAX_SEMANTIC_EVENTS: usize = 50;
 const MAX_NAVIGATION_URL_LENGTH: usize = 2048;
 const MAX_ACCESSIBLE_BUTTON_NAME_CHARS: usize = 160;
 const MAX_UI_TEXT_BYTES: usize = 4096;
+const MAX_DOCUMENT_TEXT_MATCH_CHARS: usize = 512;
 
 pub(crate) fn validate_accessible_button_name(name: &str) -> Result<()> {
     validate_accessible_name(name, "Accessible button")
@@ -85,6 +86,14 @@ pub(crate) fn validate_ui_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_document_text_match(text: &str) -> Result<()> {
+    validate_ui_text(text)?;
+    if text.chars().count() > MAX_DOCUMENT_TEXT_MATCH_CHARS {
+        bail!("Expected document text must be at most {MAX_DOCUMENT_TEXT_MATCH_CHARS} characters");
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum LaunchTarget {
     Firefox,
@@ -96,6 +105,13 @@ pub enum NavigationVerification {
     Verified,
     Mismatch,
     AddressBarNotFound,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DocumentTextVerification {
+    Match,
+    Mismatch,
+    DocumentTextNotFound,
 }
 
 impl LaunchTarget {
@@ -183,8 +199,9 @@ mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    activate_button, launch, navigate, observe, record_teaching, type_text, verify_navigation,
-    verify_navigation_origin, verify_window_title, wait_for_active_window,
+    activate_button, launch, navigate, observe, record_teaching, type_text,
+    verify_document_text_contains, verify_navigation, verify_navigation_origin,
+    verify_window_title, wait_for_active_window,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -205,6 +222,13 @@ pub async fn verify_navigation(_expected_url: &str) -> Result<NavigationVerifica
 #[cfg(not(target_os = "linux"))]
 pub async fn verify_navigation_origin(_expected_url: &str) -> Result<NavigationVerification> {
     bail!("Firefox accessibility verification is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn verify_document_text_contains(
+    _expected_text: &str,
+) -> Result<DocumentTextVerification> {
+    bail!("Writer document text verification is currently supported only on Linux")
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -267,8 +291,8 @@ pub struct SemanticEvent {
 mod tests {
     use super::{
         navigation_origin_matches, normalize_navigation_url, validate_accessible_button_name,
-        validate_accessible_text_entry_name, validate_ui_text, validate_window_title,
-        window_title_matches, MAX_UI_TEXT_BYTES,
+        validate_accessible_text_entry_name, validate_document_text_match, validate_ui_text,
+        validate_window_title, window_title_matches, MAX_UI_TEXT_BYTES,
     };
 
     #[test]
@@ -349,6 +373,15 @@ mod tests {
         assert!(validate_ui_text("safe\u{202e}text").is_err());
         assert!(validate_ui_text(&"x".repeat(MAX_UI_TEXT_BYTES)).is_ok());
         assert!(validate_ui_text(&"x".repeat(MAX_UI_TEXT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn document_text_match_is_nonempty_printable_and_bounded() {
+        assert!(validate_document_text_match("reviewed phrase").is_ok());
+        assert!(validate_document_text_match("").is_err());
+        assert!(validate_document_text_match("line one\nline two").is_err());
+        assert!(validate_document_text_match("hidden\u{202e}text").is_err());
+        assert!(validate_document_text_match(&"x".repeat(513)).is_err());
     }
 
     #[test]
