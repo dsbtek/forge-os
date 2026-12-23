@@ -74,21 +74,21 @@ pub enum Command {
         #[command(subcommand)]
         action: McpCommand,
     },
-    /// Run a validated single-step Firefox navigation skill
+    /// Run a validated skill manifest
     RunSkill {
         /// Path to a JSON skill manifest
         path: PathBuf,
-        /// User-provided HTTP(S) URL for the skill
-        url: String,
+        /// Optional user-provided HTTP(S) URL for browser-navigation skills
+        url: Option<String>,
     },
-    /// Run one installed navigation skill by its exact ID and version
+    /// Run one installed skill by its exact ID and version
     RunInstalledSkill {
         /// Installed skill ID
         id: String,
         /// Installed semantic version
         version: String,
-        /// User-provided HTTP(S) URL for the skill
-        url: String,
+        /// Optional user-provided HTTP(S) URL for browser-navigation skills
+        url: Option<String>,
     },
     /// Match a supported installed skill to an explicit browser-navigation task
     RunTask {

@@ -359,12 +359,14 @@ The first implementation milestone should be the local Rust execution and verifi
 
 ## Current CLI prototype
 
-The Rust CLI checks the configured model server, lists planned capabilities, requests a structured task plan, launches allow-listed applications after confirmation, supports consent-gated observation and teaching traces, and can open a user-supplied URL in Firefox after confirmation. A validated saved manifest can run only the single-step Firefox navigation workflow. Model-generated plans and teaching traces still do not execute; clicking and typing remain disabled.
+The Rust CLI checks the configured model server, lists planned capabilities, requests a structured task plan, launches allow-listed applications after confirmation, supports consent-gated observation and teaching traces, and can open a user-supplied URL in Firefox after confirmation. Direct skill manifests support a small set of bounded operations, including a narrowly scoped accessible-button activation. Model-generated plans and teaching traces still do not execute; general UI interaction and typing remain unavailable.
 
 Copy `.env.example` to `.env` for local model configuration. Keep `.env` private; it is ignored by Git. Then run:
 
 ```sh
 cargo run -- check-model
+cargo run -- policy status
+cargo run -- policy set ui.activate ask
 cargo run -- validate-skill ./my-skill.json
 cargo run -- install-skill ./my-skill.json
 cargo run -- activate-skill browser.open-url 1.0.0
@@ -386,7 +388,7 @@ cargo run -- teach writer
 cargo run -- plan "Open Firefox and navigate to the page I specify"
 ```
 
-Observation asks for separate consent, then reads a bounded list of accessible names and roles from the selected application's active window. UI labels can contain private information; ForgeOS does not store or send the result. Observation is read-only and does not click, type, or capture screenshots.
+Observation asks for separate consent, then reads a bounded list of accessible names and roles from the selected application's active window. UI labels can contain private information; ForgeOS does not store or send the result. The `observe` command is read-only and does not click, type, or capture screenshots.
 
 Teaching also requires explicit consent. It records only target-app focus, state, selection, and accessibility-tree events in the active window. Accessible names may contain private or typed text; each name is redacted by default during review. Use `pause`, `resume`, `stop`, or `cancel` in the terminal. Only a reviewed draft explicitly approved for saving is written under `$XDG_DATA_HOME/forgeos/teaching-drafts/` (or `~/.local/share/forgeos/teaching-drafts/`). These reference traces are marked non-executable and are not yet V1 skill manifests.
 
@@ -394,14 +396,14 @@ Teaching also requires explicit consent. It records only target-app focus, state
 
 `validate-skill` checks a Version 1 manifest's structure and safety constraints only; it does not install or run the skill. User-authored manifests and teaching traces remain separate, and teaching traces remain non-executable.
 
-`run-skill` accepts only a manifest containing exactly one `browser.navigate` step with the `task.url` input reference and exact URL verification. It displays the validated skill ID, declared preconditions, and action for confirmation; the user must confirm the preconditions are met. Address-bar verification requires separate consent. Other operations are rejected for execution.
+`run-skill` accepts supported operations including allow-listed application launch, bounded observation, exact-name button activation, browser navigation, and bounded workspace reads or new-file writes. Browser navigation requires the `task.url` input reference and exact URL verification; other skills can omit a URL. The runner displays the validated skill ID, declared preconditions, and each action; the user must confirm the preconditions. Observation and activation require their respective tool policies, and button activation is disabled by default (`cargo run -- policy set ui.activate ask` enables per-action approval). It considers only a unique visible enabled button in the selected app's active window, skips Firefox page content, and supports only its accessibility `click` action; the step cannot retry automatically. Workspace writes are limited to new files in the workspace root and never overwrite existing files.
 
-`install-skill` saves only this supported navigation workflow in the private local skill registry; the installer refuses to overwrite an existing `ID@version`, so an update requires a new version. The first installed version is active by default; newer versions remain inactive until selected. `activate-skill` switches the active version for `run-task`, and `rollback-skill` swaps back to the previously active version. `list-installed-skills` revalidates and shows active state. `run-installed-skill` selects an exact ID and version and retains the same per-run action confirmation and separate verification consent. Broader natural-language matching and other operation types are not implemented yet.
+`install-skill` currently saves only the supported Firefox navigation workflow in the private local skill registry; the installer refuses to overwrite an existing `ID@version`, so an update requires a new version. The first installed version is active by default; newer versions remain inactive until selected. `activate-skill` switches the active version for `run-task`, and `rollback-skill` swaps back to the previously active version. `list-installed-skills` revalidates and shows active state. `run-installed-skill` selects an exact ID and version and retains the same per-run action confirmation and separate verification consent. Broader natural-language matching and installing the other directly executable operations remain future work.
 
 `run-task` currently matches only explicit Firefox/browser navigation wording, requires the URL as a separate argument, and uses the active version of the matching installed skill. If multiple active skills match, it refuses to choose. It does not use a model to select a skill. The selected action still requires per-run confirmation, with separate consent for address-bar verification.
 
 Navigation history is disabled by default. Use `history enable` to opt in, `history list` to inspect entries, `history disable` to stop future recording, and `history clear` to delete entries after confirmation. It records direct Firefox navigation and saved-skill runs, storing only run source, optional skill ID/version, timestamp, and outcome; task text, URLs, and UI content are excluded. At most 100 entries are kept.
 
-The roadmap includes future optional spoken input/output and a read-only internet-search tool. Neither capability is implemented by the current CLI.
+Optional spoken input/output and a read-only internet-search tool are not implemented by the current CLI.
 
 See the [project structure](./docs/architecture/project-structure.md) for the module layout and planned adapter boundaries, and the [Phase 0 specifications](./docs/phase-0/README.md) for the initial platform and safety scope.

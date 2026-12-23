@@ -27,13 +27,8 @@ const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpTransport {
-    Stdio {
-        command: String,
-        args: Vec<String>,
-    },
-    Http {
-        url: String,
-    },
+    Stdio { command: String, args: Vec<String> },
+    Http { url: String },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -178,7 +173,9 @@ pub async fn call_tool(
 
 async fn execute_rpc(transport: &McpTransport, method: &str, params: Value) -> Result<Value> {
     match transport {
-        McpTransport::Stdio { command, args } => execute_stdio_rpc(command, args, method, params).await,
+        McpTransport::Stdio { command, args } => {
+            execute_stdio_rpc(command, args, method, params).await
+        }
         McpTransport::Http { url } => execute_http_rpc(url, method, params).await,
     }
 }
@@ -308,7 +305,10 @@ async fn execute_http_rpc(url: &str, method: &str, params: Value) -> Result<Valu
     if !resp.status().is_success() {
         bail!("HTTP MCP server returned status {}", resp.status());
     }
-    let msg: Value = resp.json().await.context("Invalid JSON-RPC response from HTTP MCP")?;
+    let msg: Value = resp
+        .json()
+        .await
+        .context("Invalid JSON-RPC response from HTTP MCP")?;
     if let Some(error) = msg.get("error") {
         bail!("MCP server returned JSON-RPC error: {error}");
     }
@@ -348,7 +348,10 @@ fn validate_mcp_http_url(raw_url: &str) -> Result<Url> {
 fn insert_server_at(path: &Path, entry: McpServerConfig) -> Result<()> {
     let mut store = load_store(path)?;
     if store.servers.iter().any(|s| s.name == entry.name) {
-        bail!("MCP server '{}' is already registered; remove it first to replace", entry.name);
+        bail!(
+            "MCP server '{}' is already registered; remove it first to replace",
+            entry.name
+        );
     }
     store.servers.push(entry);
     store.servers.sort_by(|a, b| a.name.cmp(&b.name));
@@ -390,7 +393,10 @@ fn load_store(path: &Path) -> Result<McpServerStore> {
     let store: McpServerStore =
         serde_json::from_slice(&bytes).context("MCP server config is not valid JSON")?;
     if store.format_version != MCP_FORMAT_VERSION {
-        bail!("Unsupported MCP server config version {}", store.format_version);
+        bail!(
+            "Unsupported MCP server config version {}",
+            store.format_version
+        );
     }
     Ok(store)
 }
@@ -400,7 +406,8 @@ fn save_store(path: &Path, store: &McpServerStore) -> Result<()> {
         .parent()
         .context("MCP server config path has no parent directory")?;
     ensure_private_directory(dir, "mcp servers")?;
-    let bytes = serde_json::to_vec_pretty(store).context("Could not serialize MCP server config")?;
+    let bytes =
+        serde_json::to_vec_pretty(store).context("Could not serialize MCP server config")?;
     if bytes.len() > MAX_MCP_CONFIG_BYTES {
         bail!("MCP server config exceeds {MAX_MCP_CONFIG_BYTES} bytes");
     }

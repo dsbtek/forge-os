@@ -7,8 +7,9 @@ use atspi::{
         object::{ChildrenChangedEvent, SelectionChangedEvent, StateChangedEvent},
     },
     proxy::accessible::ObjectRefExt,
-    proxy::text::TextProxy, AccessibilityConnection, Event, FocusEvents, ObjectEvents,
-    ObjectRefOwned, Role, State,
+    proxy::action::ActionProxy,
+    proxy::text::TextProxy,
+    AccessibilityConnection, Event, FocusEvents, ObjectEvents, ObjectRefOwned, Role, State,
 };
 use futures_util::StreamExt;
 use tokio::{
@@ -36,6 +37,13 @@ pub async fn observe(target: LaunchTarget) -> Result<Observation> {
     timeout(OBSERVATION_TIMEOUT, observe_inner(target))
         .await
         .context("AT-SPI observation timed out after 10 seconds")?
+}
+
+pub async fn activate_button(target: LaunchTarget, name: &str) -> Result<()> {
+    crate::desktop::validate_accessible_button_name(name)?;
+    timeout(OBSERVATION_TIMEOUT, activate_button_inner(target, name))
+        .await
+        .context("AT-SPI button activation timed out after 10 seconds")?
 }
 
 pub async fn verify_navigation(expected_url: &str) -> Result<NavigationVerification> {
@@ -234,6 +242,170 @@ async fn observe_inner(target: LaunchTarget) -> Result<Observation> {
         truncated,
         nodes,
     })
+}
+
+async fn activate_button_inner(target: LaunchTarget, expected_name: &str) -> Result<()> {
+    const MAX_BUTTON_ACTIONS: i32 = 8;
+
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let (application_root, active_window) = resolve_active_window(&connection, target).await?;
+    let application_bus = application_root
+        .name_as_str()
+        .context("Selected application has no accessibility bus name")?;
+
+    let mut pending = vec![(active_window, 0usize)];
+    let mut candidates = Vec::new();
+    let mut inspected_nodes = 0usize;
+    let mut truncated = false;
+
+    while let Some((reference, depth)) = pending.pop() {
+        if reference.is_null() {
+            continue;
+        }
+        if inspected_nodes >= MAX_NODES {
+            truncated = true;
+            break;
+        }
+        inspected_nodes += 1;
+
+        let proxy = reference
+            .as_accessible_proxy(connection.connection())
+            .await
+            .context("Could not inspect an accessible UI element")?;
+        let role = proxy
+            .get_role()
+            .await
+            .context("Could not read an accessible UI element role")?;
+        if matches!(role, Role::DocumentWeb | Role::DocumentFrame) {
+            continue;
+        }
+        if role == Role::Button {
+            let name = proxy
+                .name()
+                .await
+                .context("Could not read an accessible button name")?;
+            if name == expected_name {
+                candidates.push(reference.clone());
+            }
+        }
+
+        let child_count = proxy
+            .child_count()
+            .await
+            .context("Could not count accessible UI element children")?
+            .max(0) as usize;
+        if depth >= MAX_DEPTH {
+            truncated |= child_count > 0;
+            continue;
+        }
+
+        let child_limit = child_count.min(MAX_CHILDREN_PER_NODE);
+        truncated |= child_count > child_limit;
+        let available = MAX_NODES.saturating_sub(inspected_nodes + pending.len());
+        truncated |= child_limit > available;
+        for index in (0..child_limit.min(available)).rev() {
+            let child = proxy
+                .get_child_at_index(index as i32)
+                .await
+                .with_context(|| format!("Could not access UI child {index}"))?;
+            if !child.is_null() {
+                pending.push((child, depth + 1));
+            }
+        }
+    }
+
+    if truncated {
+        bail!("Accessibility tree exceeded the bounded scan; refusing to guess which button to activate");
+    }
+    if candidates.len() != 1 {
+        bail!(
+            "Expected exactly one button named {}; found {}; refusing to guess",
+            serde_json::to_string(expected_name)?,
+            candidates.len()
+        );
+    }
+
+    let button = candidates.pop().expect("candidate count was checked");
+    if !belongs_to_active_window(
+        &connection,
+        &application_root,
+        application_bus,
+        button.clone(),
+    )
+    .await?
+    {
+        bail!("The matched button is no longer in the selected application's active window");
+    }
+
+    let button_proxy = button
+        .as_accessible_proxy(connection.connection())
+        .await
+        .context("Could not recheck the selected button")?;
+    if button_proxy
+        .get_role()
+        .await
+        .context("Could not recheck the selected button role")?
+        != Role::Button
+        || button_proxy
+            .name()
+            .await
+            .context("Could not recheck the selected button name")?
+            != expected_name
+    {
+        bail!("The selected button changed before activation; refusing to continue");
+    }
+    let state = button_proxy
+        .get_state()
+        .await
+        .context("Could not recheck the selected button state")?;
+    if !state.contains(State::Enabled)
+        || !state.contains(State::Sensitive)
+        || !state.contains(State::Visible)
+        || !state.contains(State::Showing)
+    {
+        bail!("The selected button is not visible, enabled, and sensitive");
+    }
+
+    let destination = button
+        .name_as_str()
+        .context("Selected button has no accessibility bus name")?;
+    let action_proxy = ActionProxy::builder(connection.connection())
+        .destination(destination)?
+        .path(button.path_as_str())?
+        .build()
+        .await?;
+    let action_count = action_proxy
+        .n_actions()
+        .await
+        .context("Could not inspect the selected button actions")?;
+    if action_count < 1 || action_count > MAX_BUTTON_ACTIONS {
+        bail!("Selected button exposes an unsupported number of accessibility actions");
+    }
+
+    let mut click_index = None;
+    for index in 0..action_count {
+        if action_proxy
+            .get_name(index)
+            .await
+            .context("Could not read a button accessibility action name")?
+            .eq_ignore_ascii_case("click")
+        {
+            if click_index.replace(index).is_some() {
+                bail!("Selected button exposes multiple click actions; refusing to guess");
+            }
+        }
+    }
+    let click_index = click_index.context("Selected button does not expose a click action")?;
+    if !action_proxy
+        .do_action(click_index)
+        .await
+        .context("Could not activate the selected button")?
+    {
+        bail!("The accessibility service declined the button click action");
+    }
+    Ok(())
 }
 
 pub async fn record_teaching(target: LaunchTarget) -> Result<Option<Vec<SemanticEvent>>> {
@@ -468,7 +640,10 @@ async fn capture_events(
         }
     }
 
-    eprintln!("Teaching stopped; {} temporary semantic events captured.", recorded.len());
+    eprintln!(
+        "Teaching stopped; {} temporary semantic events captured.",
+        recorded.len()
+    );
     Ok(Some(recorded))
 }
 
@@ -568,22 +743,13 @@ async fn deregister_teaching_events(connection: &AccessibilityConnection) -> Res
     if let Err(error) = connection.deregister_event::<FocusEvent>().await {
         errors.push(format!("focus: {error:#}"));
     }
-    if let Err(error) = connection
-        .deregister_event::<StateChangedEvent>()
-        .await
-    {
+    if let Err(error) = connection.deregister_event::<StateChangedEvent>().await {
         errors.push(format!("state: {error:#}"));
     }
-    if let Err(error) = connection
-        .deregister_event::<SelectionChangedEvent>()
-        .await
-    {
+    if let Err(error) = connection.deregister_event::<SelectionChangedEvent>().await {
         errors.push(format!("selection: {error:#}"));
     }
-    if let Err(error) = connection
-        .deregister_event::<ChildrenChangedEvent>()
-        .await
-    {
+    if let Err(error) = connection.deregister_event::<ChildrenChangedEvent>().await {
         errors.push(format!("tree: {error:#}"));
     }
     if errors.is_empty() {
@@ -667,7 +833,10 @@ mod tests {
 
     #[test]
     fn target_matching_is_limited_to_allow_listed_app_names() {
-        assert!(target_matches_name(LaunchTarget::Firefox, "Mozilla Firefox"));
+        assert!(target_matches_name(
+            LaunchTarget::Firefox,
+            "Mozilla Firefox"
+        ));
         assert!(target_matches_name(LaunchTarget::Writer, "LibreOffice"));
         assert!(target_matches_name(LaunchTarget::Writer, "soffice"));
         assert!(!target_matches_name(LaunchTarget::Firefox, "Google Chrome"));

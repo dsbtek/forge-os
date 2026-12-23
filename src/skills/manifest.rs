@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_WORKSPACE_WRITE_BYTES: usize = 64 * 1024;
 const MAX_STEPS: usize = 50;
 const MAX_VERIFICATIONS: usize = 20;
 const MAX_TAGS: usize = 20;
@@ -281,11 +282,12 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
     }
     ensure_unique(manifest.platforms.iter().map(String::as_str), "Platform")?;
 
-    if manifest
-        .applications
-        .iter()
-        .any(|application| !matches!(application.as_str(), "firefox" | "libreoffice-writer" | "workspace" | "web"))
-    {
+    if manifest.applications.iter().any(|application| {
+        !matches!(
+            application.as_str(),
+            "firefox" | "libreoffice-writer" | "workspace" | "web"
+        )
+    }) {
         bail!("Skill applications must use allow-listed IDs ('firefox', 'libreoffice-writer', 'workspace', or 'web')");
     }
     if manifest.applications.is_empty()
@@ -426,13 +428,99 @@ fn validate_operation_compatibility(manifest: &SkillManifest, step: &SkillStep) 
                 );
             }
         }
+        SkillOperation::UiActivate => {
+            if step.parameters.len() != 2 {
+                bail!("ui.activate must use only 'application' and 'name' parameters");
+            }
+            let application = step
+                .parameters
+                .get("application")
+                .and_then(Value::as_str)
+                .context("ui.activate requires an 'application' string parameter")?;
+            if !matches!(application, "firefox" | "libreoffice-writer")
+                || !manifest
+                    .applications
+                    .iter()
+                    .any(|declared| declared == application)
+            {
+                bail!("ui.activate target must be an allow-listed, declared desktop application");
+            }
+            let name = step
+                .parameters
+                .get("name")
+                .and_then(Value::as_str)
+                .context("ui.activate requires an exact accessible button 'name'")?;
+            crate::desktop::validate_accessible_button_name(name)?;
+            if !manifest.capabilities.contains(&SkillCapability::UiObserve) {
+                bail!("ui.activate also requires the declared 'ui.observe' capability");
+            }
+            if step.max_retries != 0 {
+                bail!("ui.activate steps must not retry automatically");
+            }
+        }
+        SkillOperation::WorkspaceRead => {
+            if step.parameters.len() != 1 {
+                bail!("workspace.read must use only a relative 'path' parameter");
+            }
+            let path = step
+                .parameters
+                .get("path")
+                .and_then(Value::as_str)
+                .context("workspace.read requires a relative 'path' string parameter")?;
+            validate_workspace_relative_path(path)?;
+        }
+        SkillOperation::WorkspaceWrite => {
+            if step.parameters.len() != 2 {
+                bail!("workspace.write must use only relative 'path' and 'contents' parameters");
+            }
+            let path = step
+                .parameters
+                .get("path")
+                .and_then(Value::as_str)
+                .context("workspace.write requires a relative 'path' string parameter")?;
+            let contents = step
+                .parameters
+                .get("contents")
+                .and_then(Value::as_str)
+                .context("workspace.write requires a UTF-8 'contents' string parameter")?;
+            validate_workspace_write(path, contents)?;
+            if step.max_retries != 0 {
+                bail!("workspace.write steps must not retry automatically");
+            }
+        }
         SkillOperation::UiObserve
-        | SkillOperation::UiActivate
         | SkillOperation::UiTypeText
         | SkillOperation::WebSearch
-        | SkillOperation::WorkspaceRead
-        | SkillOperation::WorkspaceWrite
         | SkillOperation::TaskVerify => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_workspace_relative_path(path: &str) -> Result<()> {
+    const MAX_WORKSPACE_PATH_BYTES: usize = 512;
+
+    if path.is_empty() || path.len() > MAX_WORKSPACE_PATH_BYTES {
+        bail!("Workspace path must contain between 1 and {MAX_WORKSPACE_PATH_BYTES} bytes");
+    }
+    if path.contains('\\') || path.chars().any(char::is_control) {
+        bail!("Workspace path must not contain backslashes or control characters");
+    }
+    if path
+        .split('/')
+        .any(|component| component.is_empty() || component == "." || component == "..")
+    {
+        bail!("Workspace path must contain only normal relative path components");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_workspace_write(path: &str, contents: &str) -> Result<()> {
+    validate_workspace_relative_path(path)?;
+    if path.contains('/') {
+        bail!("workspace.write can create files only in the workspace root");
+    }
+    if contents.len() > MAX_WORKSPACE_WRITE_BYTES {
+        bail!("Workspace content exceeds the {MAX_WORKSPACE_WRITE_BYTES}-byte write limit");
     }
     Ok(())
 }
@@ -501,7 +589,10 @@ fn is_semver(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_manifest, validate_navigation_skill, SkillOperation};
+    use super::{
+        parse_manifest, validate_navigation_skill, validate_workspace_write, SkillOperation,
+        MAX_WORKSPACE_WRITE_BYTES,
+    };
     use serde_json::{json, Value};
 
     fn valid_manifest() -> Value {
@@ -572,6 +663,48 @@ mod tests {
     }
 
     #[test]
+    fn workspace_write_is_root_scoped_and_size_bounded() {
+        assert!(validate_workspace_write("created.txt", "content").is_ok());
+        assert!(validate_workspace_write("nested/created.txt", "content").is_err());
+        assert!(validate_workspace_write("../outside.txt", "content").is_err());
+
+        let maximum_contents = "x".repeat(MAX_WORKSPACE_WRITE_BYTES);
+        assert!(validate_workspace_write("created.txt", &maximum_contents).is_ok());
+        let oversized_contents = "x".repeat(MAX_WORKSPACE_WRITE_BYTES + 1);
+        assert!(validate_workspace_write("created.txt", &oversized_contents).is_err());
+    }
+
+    #[test]
+    fn ui_activate_requires_declared_observation_and_no_retries() {
+        let mut manifest = valid_manifest();
+        manifest["applications"] = json!(["firefox"]);
+        manifest["capabilities"] = json!(["ui.activate", "ui.observe"]);
+        manifest["steps"][0] = json!({
+            "id": "click-save",
+            "operation": "ui.activate",
+            "parameters": {"application": "firefox", "name": "Save"},
+            "max_retries": 0
+        });
+        manifest["verification"][0] = json!({
+            "id": "saved-file",
+            "condition": "file_exists",
+            "parameters": {"path": "/tmp/saved.txt"}
+        });
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_ok());
+
+        manifest["capabilities"] = json!(["ui.activate"]);
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["capabilities"] = json!(["ui.activate", "ui.observe"]);
+        manifest["steps"][0]["max_retries"] = json!(1);
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["steps"][0]["max_retries"] = json!(0);
+        manifest["steps"][0]["parameters"]["application"] = json!("writer");
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+    }
+
+    #[test]
     fn runner_rejects_manifests_with_multiple_actions() {
         let mut manifest = valid_manifest();
         manifest["steps"].as_array_mut().unwrap().push(json!({
@@ -619,7 +752,7 @@ mod tests {
             "steps": [{
                 "id": "read-src",
                 "operation": "workspace.read",
-                "parameters": {},
+                "parameters": {"path": "src/main.rs"},
                 "max_retries": 0
             }],
             "verification": [{
@@ -632,6 +765,10 @@ mod tests {
         let parsed = parse_manifest(&serde_json::to_vec(&coding_manifest).unwrap()).unwrap();
         assert_eq!(parsed.domain.as_deref(), Some("coding"));
         assert_eq!(parsed.tags, vec!["rust", "coding", "refactor"]);
+
+        let mut invalid_path = coding_manifest.clone();
+        invalid_path["steps"][0]["parameters"]["path"] = json!("../outside.txt");
+        assert!(parse_manifest(&serde_json::to_vec(&invalid_path).unwrap()).is_err());
 
         let mut bad_guidance = coding_manifest.clone();
         bad_guidance["guidance"] = json!("x".repeat(4001));

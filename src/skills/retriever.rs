@@ -159,11 +159,7 @@ fn skill_search_text(manifest: &SkillManifest) -> String {
     parts.join(" ")
 }
 
-fn keyword_bm25_scores(
-    task: &str,
-    docs: &[ActiveSkillDocument],
-    doc_texts: &[String],
-) -> Vec<f32> {
+fn keyword_bm25_scores(task: &str, docs: &[ActiveSkillDocument], doc_texts: &[String]) -> Vec<f32> {
     let query_tokens = tokenize(task);
     if query_tokens.is_empty() {
         return vec![0.0; docs.len()];
@@ -191,7 +187,9 @@ fn keyword_bm25_scores(
         .iter()
         .map(|qt| {
             let doc_freq = *df.get(qt).unwrap_or(&0) as f32;
-            ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln().max(0.1)
+            ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
+                .ln()
+                .max(0.1)
         })
         .sum::<f32>()
         .max(0.1);
@@ -214,7 +212,9 @@ fn keyword_bm25_scores(
                 let tf = *tf_map.get(qt).unwrap_or(&0) as f32;
                 if tf > 0.0 {
                     let doc_freq = *df.get(qt).unwrap_or(&0) as f32;
-                    let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln().max(0.1);
+                    let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
+                        .ln()
+                        .max(0.1);
                     let denom = tf + k1 * (1.0 - b + b * (dl / avg_dl));
                     bm25 += idf * ((tf * (k1 + 1.0)) / denom);
                 }
@@ -265,9 +265,27 @@ fn tokenize(text: &str) -> Vec<String> {
 fn is_stopword(word: &str) -> bool {
     matches!(
         word,
-        "the" | "and" | "for" | "with" | "that" | "this" | "from" | "into" | "onto" | "can"
-            | "you" | "please" | "want" | "need" | "help" | "make" | "use" | "using" | "about"
-            | "task" | "how"
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "into"
+            | "onto"
+            | "can"
+            | "you"
+            | "please"
+            | "want"
+            | "need"
+            | "help"
+            | "make"
+            | "use"
+            | "using"
+            | "about"
+            | "task"
+            | "how"
     )
 }
 
@@ -280,7 +298,13 @@ mod tests {
     use super::{cosine_similarity, retrieve_skills, RetrievalMethod};
     use crate::skills::{manifest::SkillManifest, registry::ActiveSkillDocument};
 
-    fn make_skill(id: &str, name: &str, desc: &str, domain: &str, tags: &[&str]) -> ActiveSkillDocument {
+    fn make_skill(
+        id: &str,
+        name: &str,
+        desc: &str,
+        domain: &str,
+        tags: &[&str],
+    ) -> ActiveSkillDocument {
         let manifest: SkillManifest = serde_json::from_value(json!({
             "format_version": 1,
             "id": id,
@@ -333,12 +357,14 @@ mod tests {
             ),
         ];
 
-        let web_hits = retrieve_skills("Browse the internet for Rust async docs", &docs, None, 3).await;
+        let web_hits =
+            retrieve_skills("Browse the internet for Rust async docs", &docs, None, 3).await;
         assert!(!web_hits.is_empty());
         assert_eq!(web_hits[0].manifest.id, "web.browse-internet");
         assert_eq!(web_hits[0].method, RetrievalMethod::KeywordFallback);
 
-        let code_hits = retrieve_skills("Help me with a Rust coding refactor", &docs, None, 3).await;
+        let code_hits =
+            retrieve_skills("Help me with a Rust coding refactor", &docs, None, 3).await;
         assert!(!code_hits.is_empty());
         assert_eq!(code_hits[0].manifest.id, "coding.rust-refactor");
         assert_eq!(code_hits[0].method, RetrievalMethod::KeywordFallback);

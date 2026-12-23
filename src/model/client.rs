@@ -9,8 +9,7 @@ use crate::{
 };
 
 use super::protocol::{
-    ChatCompletionRequest, ChatCompletionResponse, ChatMessage, EmbeddingRequest,
-    EmbeddingResponse,
+    ChatCompletionRequest, ChatCompletionResponse, ChatMessage, EmbeddingRequest, EmbeddingResponse,
 };
 
 pub struct ModelClient {
@@ -37,15 +36,25 @@ impl ModelClient {
 
     pub async fn check_health(&self) -> Result<()> {
         let url = self.endpoint("health")?;
-        let response = self.authorize(self.client.get(url)).send().await
+        let response = self
+            .authorize(self.client.get(url))
+            .send()
+            .await
             .context("Could not reach the configured model server")?;
         if !response.status().is_success() {
-            anyhow::bail!("Model server health check failed with HTTP {}", response.status());
+            anyhow::bail!(
+                "Model server health check failed with HTTP {}",
+                response.status()
+            );
         }
         Ok(())
     }
 
-    pub async fn plan(&self, task: &str, retrieved_skills: &[RetrievedSkill]) -> Result<PlanResponse> {
+    pub async fn plan(
+        &self,
+        task: &str,
+        retrieved_skills: &[RetrievedSkill],
+    ) -> Result<PlanResponse> {
         let system_prompt = PlanRequest::build_system_prompt(retrieved_skills);
         let request = ChatCompletionRequest {
             model: &self.model,
@@ -64,7 +73,12 @@ impl ModelClient {
         };
         let url = self.endpoint("v1/chat/completions")?;
         let response = self
-            .authorize(self.client.post(url).header("X-Memory-Mode", "off").json(&request))
+            .authorize(
+                self.client
+                    .post(url)
+                    .header("X-Memory-Mode", "off")
+                    .json(&request),
+            )
             .send()
             .await
             .context("Could not reach the configured model server")?;

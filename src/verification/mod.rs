@@ -35,10 +35,9 @@ where
         VerificationCondition::UrlExactMatches => {
             let expected_url = task_url.context("url_exact_matches requires a task URL")?;
             let summary = format!("Verify Firefox address bar matches {expected_url}");
-            let authorized =
-                tool_config::authorize_tool(ToolId::UiObserve, &summary, || {
-                    confirm_url_fn(expected_url)
-                })?;
+            let authorized = tool_config::authorize_tool(ToolId::UiObserve, &summary, || {
+                confirm_url_fn(expected_url)
+            })?;
             if !authorized {
                 return Ok(CheckOutcome {
                     id: verification.id.clone(),

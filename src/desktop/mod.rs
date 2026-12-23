@@ -3,6 +3,29 @@ use clap::ValueEnum;
 
 pub const MAX_SEMANTIC_EVENTS: usize = 50;
 const MAX_NAVIGATION_URL_LENGTH: usize = 2048;
+const MAX_ACCESSIBLE_BUTTON_NAME_CHARS: usize = 160;
+
+pub(crate) fn validate_accessible_button_name(name: &str) -> Result<()> {
+    if name.trim().is_empty()
+        || name.chars().count() > MAX_ACCESSIBLE_BUTTON_NAME_CHARS
+        || name.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+    {
+        bail!(
+            "Accessible button name must contain 1 to {MAX_ACCESSIBLE_BUTTON_NAME_CHARS} non-control characters"
+        );
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum LaunchTarget {
@@ -102,7 +125,8 @@ mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    launch, navigate, observe, record_teaching, verify_navigation, wait_for_active_window,
+    activate_button, launch, navigate, observe, record_teaching, verify_navigation,
+    wait_for_active_window,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -131,6 +155,11 @@ pub async fn wait_for_active_window(
 #[cfg(not(target_os = "linux"))]
 pub async fn observe(_target: LaunchTarget) -> Result<Observation> {
     bail!("Desktop accessibility observation is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn activate_button(_target: LaunchTarget, _name: &str) -> Result<()> {
+    bail!("Accessible button activation is currently supported only on Linux")
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -163,7 +192,7 @@ pub struct SemanticEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_navigation_url;
+    use super::{normalize_navigation_url, validate_accessible_button_name};
 
     #[test]
     fn normalizes_http_urls_and_rejects_non_web_or_credential_urls() {
@@ -188,5 +217,14 @@ mod tests {
         assert_eq!(apps.len(), 2);
         assert_eq!(apps[0].id, "firefox");
         assert_eq!(apps[1].id, "libreoffice-writer");
+    }
+
+    #[test]
+    fn accessible_button_names_are_bounded_and_printable() {
+        assert!(validate_accessible_button_name("Save").is_ok());
+        assert!(validate_accessible_button_name("  ").is_err());
+        assert!(validate_accessible_button_name("Save\u{001b}[31m").is_err());
+        assert!(validate_accessible_button_name("Save\u{202e}").is_err());
+        assert!(validate_accessible_button_name(&"x".repeat(161)).is_err());
     }
 }

@@ -7,7 +7,10 @@ use std::{
 };
 
 use crate::{
-    config::{Cli, Command, DraftsCommand, HistoryCommand, McpCommand, PolicyCommand, Settings, VoiceCommand},
+    config::{
+        Cli, Command, DraftsCommand, HistoryCommand, McpCommand, PolicyCommand, Settings,
+        VoiceCommand,
+    },
     desktop::{self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent},
     history::{self, SkillRunOutcome},
     mcp,
@@ -142,7 +145,11 @@ pub async fn run() -> Result<()> {
             McpCommand::List => {
                 println!("{}", serde_json::to_string_pretty(&mcp::list_servers()?)?);
             }
-            McpCommand::AddStdio { name, command, args } => {
+            McpCommand::AddStdio {
+                name,
+                command,
+                args,
+            } => {
                 let entry = mcp::add_stdio_server(&name, &command, args)?;
                 println!("{}", serde_json::to_string_pretty(&entry)?);
             }
@@ -214,11 +221,11 @@ pub async fn run() -> Result<()> {
             }
         },
         Command::RunSkill { path, url } => {
-            run_manifest_skill(&path, Some(&url), None).await?;
+            run_manifest_skill(&path, url.as_deref(), None).await?;
         }
         Command::RunInstalledSkill { id, version, url } => {
             let path = skills::resolve_installed_skill(&id, &version)?;
-            run_manifest_skill(&path, Some(&url), Some((&id, &version))).await?;
+            run_manifest_skill(&path, url.as_deref(), Some((&id, &version))).await?;
         }
         Command::RunTask { task, url } => {
             let docs = skills::load_active_skill_documents()?;
@@ -281,19 +288,20 @@ pub async fn run() -> Result<()> {
                 }
             }
             HistoryCommand::Retention { days } => {
-                let parsed = if days.trim().eq_ignore_ascii_case("none") {
-                    None
-                } else {
-                    Some(
-                        days.trim()
-                            .parse::<u32>()
-                            .context("Retention must be a positive integer number of days or 'none'")?,
-                    )
-                };
+                let parsed =
+                    if days.trim().eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(days.trim().parse::<u32>().context(
+                            "Retention must be a positive integer number of days or 'none'",
+                        )?)
+                    };
                 history::set_retention_days(parsed)?;
                 match parsed {
                     Some(d) => println!("Set history retention to {d} day(s)."),
-                    None => println!("Disabled age-based history pruning (100-entry cap still applies)."),
+                    None => println!(
+                        "Disabled age-based history pruning (100-entry cap still applies)."
+                    ),
                 }
             }
         },
@@ -320,13 +328,15 @@ pub async fn run() -> Result<()> {
                     StageStatus::Ok,
                     format!("Spawned {} (PID {pid})", application.display_name()),
                 );
-                let verify_summary = format!("Verify {} active window readiness", application.display_name());
-                let verify_authorized = tool_config::authorize_tool(
-                    ToolId::UiObserve,
-                    &verify_summary,
-                    || confirm_launch_readiness(application),
-                )
-                .unwrap_or(false);
+                let verify_summary = format!(
+                    "Verify {} active window readiness",
+                    application.display_name()
+                );
+                let verify_authorized =
+                    tool_config::authorize_tool(ToolId::UiObserve, &verify_summary, || {
+                        confirm_launch_readiness(application)
+                    })
+                    .unwrap_or(false);
                 if verify_authorized {
                     match desktop::wait_for_active_window(
                         application,
@@ -496,12 +506,21 @@ pub async fn run() -> Result<()> {
             if !retrieved.is_empty() {
                 let labels: Vec<_> = retrieved
                     .iter()
-                    .map(|s| format!("{}@{}(score={:.2})", s.manifest.id, s.manifest.version, s.score))
+                    .map(|s| {
+                        format!(
+                            "{}@{}(score={:.2})",
+                            s.manifest.id, s.manifest.version, s.score
+                        )
+                    })
                     .collect();
                 trace.record(
                     LifecycleStage::RetrieveSkills,
                     StageStatus::Ok,
-                    format!("Retrieved {} skill(s): {}", retrieved.len(), labels.join(", ")),
+                    format!(
+                        "Retrieved {} skill(s): {}",
+                        retrieved.len(),
+                        labels.join(", ")
+                    ),
                 );
                 eprintln!("Retrieved skills: {}", labels.join(", "));
             } else {
@@ -510,7 +529,9 @@ pub async fn run() -> Result<()> {
                     StageStatus::Skipped,
                     "No matching active skills found",
                 );
-                eprintln!("No active installed skills matched this task; planning with base rules only.");
+                eprintln!(
+                    "No active installed skills matched this task; planning with base rules only."
+                );
             }
             let matched_ids: Vec<String> = retrieved
                 .iter()
@@ -618,6 +639,13 @@ async fn run_manifest_skill(
 
     match report {
         Ok(report) => {
+            for output in &report.workspace_reads {
+                println!(
+                    "Workspace file {} (JSON-escaped UTF-8): {}",
+                    serde_json::to_string(&output.path)?,
+                    serde_json::to_string(&output.contents)?
+                );
+            }
             report.trace.print_summary();
             history::record_skill_run(&manifest.id, &manifest.version, report.outcome)
                 .context("Skill run completed, but local history could not be updated")?;

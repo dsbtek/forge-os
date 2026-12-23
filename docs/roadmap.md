@@ -44,13 +44,13 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Prefer application APIs, accessibility/UI automation interfaces, or other stable semantic controls over blind coordinate replay.
 - Add foreground-app checks, timeouts, cancellation, and safe handling for missing or unexpected UI state.
 
-**Implemented initial slices:** `cargo run -- launch firefox` and `cargo run -- launch writer` start fixed allow-listed executables after an interactive confirmation. `cargo run -- observe firefox` and `cargo run -- observe writer` ask separately for consent, then read a bounded set of accessible names and roles from the selected application's active window. Observation is local, read-only, and not stored or sent to the model; clicking and typing remain disabled.
+**Implemented initial slices:** `cargo run -- launch firefox` and `cargo run -- launch writer` start fixed allow-listed executables after an interactive confirmation. `cargo run -- observe firefox` and `cargo run -- observe writer` ask separately for consent, then read a bounded set of accessible names and roles from the selected application's active window. Observation is local, read-only, and not stored or sent to the model; general clicking and typing remain disabled, apart from the narrowly scoped Phase 4 button action.
 
 **Exit criteria**
 
 - A user can request an allowed application launch and see which application ForgeOS intends to open.
 - Unsupported applications and launch requests outside the configured policy fail clearly without attempting execution.
-- The agent can observe a bounded accessibility tree for the selected application's active window; readiness verification remains future work.
+- The agent can observe a bounded accessibility tree for the selected application's active window; launch readiness can be checked with an optional active-window check, while broader readiness verification remains future work.
 
 ## Phase 3 — Explicit teaching and local skill capture
 
@@ -87,7 +87,11 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Each task ends with verified success, partial completion, or a specific failure reason.
 - Destructive or externally consequential actions cannot be silently replayed from a demonstration.
 
-**Implemented initial slices:** `cargo run -- navigate <HTTP(S)-URL>` validates and normalizes a user-supplied URL, shows it for confirmation, then starts Firefox with a fixed `--new-window` argument. A separate consent prompt can authorize a bounded read-only AT-SPI check of Firefox toolbar text-entry labels and address-bar value; web-page content is not traversed, and only an exact normalized URL match is reported as verified. This verifies the address-bar destination, not page-load completion or site content. The CLI validates a bounded, strict Version 1 manifest and can run only the single-step user-URL Firefox navigation shape, with explicit action confirmation and separate verification consent. That supported shape can be installed into a private local registry, listed, and run by exact ID/version; the installer rejects attempts to overwrite an existing version. `cargo run -- run-task <task> <URL>` conservatively matches only explicit Firefox/browser navigation wording, uses no model for selection, and stops if the match is absent or ambiguous. Cancellation during a multi-step workflow, other operation execution, and the full Phase 4 exit criteria remain future work.
+**Implemented initial slices:** `cargo run -- navigate <HTTP(S)-URL>` validates and normalizes a user-supplied URL, shows it for confirmation, then starts Firefox with a fixed `--new-window` argument. A separate consent prompt can authorize a bounded read-only AT-SPI check of Firefox toolbar text-entry labels and address-bar value; web-page content is not traversed, and only an exact normalized URL match is reported as verified. This verifies the address-bar destination, not page-load completion or site content. The strict Version 1 runner supports bounded multi-step manifests made from the implemented operations described below, with per-step policy authorization and verification. The local installer and registry still accept only the supported Firefox navigation shape, reject attempts to overwrite an existing version, and run exact IDs/versions. `cargo run -- run-task <task> <URL>` conservatively matches only explicit Firefox/browser navigation wording, uses no model for selection, and stops if the match is absent or ambiguous. The runner checks for cancellation between steps; interruption of in-flight operations and the full Phase 4 exit criteria remain future work.
+
+**Implemented additional slices:** `workspace.read` can read a UTF-8 text file from the current working directory after its tool policy authorizes the step. It accepts only a relative path, refuses symbolic links and non-regular files, caps reads at 64 KiB, and prints contents JSON-escaped. `workspace.write` can create a new UTF-8 file directly in the workspace root after explicit per-step approval or an explicit `auto` policy; in `ask` mode, the approval prompt displays the JSON-escaped contents for review. It caps content at 64 KiB, creates files with private permissions, and refuses existing paths rather than overwriting them. Workspace edits, nested-path writes, and other unsupported operations remain disabled.
+
+**Implemented additional slice:** `ui.activate` accepts a declared Firefox or LibreOffice Writer target and an exact accessible button name. It requires both `ui.observe` and `ui.activate` capabilities and policies; `ui.activate` is disabled by default. The runtime inspects only the active window, skips Firefox page content, and refuses truncated trees, duplicate names, hidden/disabled controls, non-button roles, or anything without one machine-readable `click` action. It never retries the action. This is not general UI automation; typing, document editing, arbitrary web-page interaction, and other unsupported operations remain future work.
 
 ## Phase 5 — Memory, refinement, and reliability
 
@@ -104,7 +108,7 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - Evaluations detect regressions in both completion and safety behavior.
 - The agent does not confuse inferred outcomes with independently verified results.
 
-**Implemented initial slices:** Opt-in navigation history is disabled by default and records both direct Firefox navigation and saved-skill runs. It stores only the run source, optional skill ID/version, timestamp, and outcome; excludes task text, URLs, and observed UI content; retains at most 100 entries; and provides CLI status, list, enable/disable, and user-confirmed clear operations. The local skill registry keeps installed versions immutable and supports explicit activation and rollback between versions. Semantic memory, history for other task types, retention-by-age settings, and automated skill correction remain future work.
+**Implemented initial slices:** Opt-in navigation history is disabled by default and records both direct Firefox navigation and saved-skill runs. It stores only the run source, optional skill ID/version, timestamp, and outcome; excludes task text, URLs, and observed UI content; retains at most 100 entries; supports configurable age-based retention; and provides CLI status, list, enable/disable, and user-confirmed clear operations. The local skill registry keeps installed versions immutable and supports explicit activation and rollback between versions. Semantic memory, history for other task types, and automated skill correction remain future work.
 
 ## Phase 6 — Broaden platform and application coverage
 
@@ -123,6 +127,8 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - A skill is offered only where its declared requirements and permissions are satisfied.
 - Voice-to-text input and text-to-voice output can be enabled or disabled independently of desktop action permissions.
 - External MCP tool calls are governed by `tool-policy.json` (`disabled`, `ask`, or `auto`) and treat external server responses as untrusted data.
+
+**Implemented initial slices:** MCP server registration, tool discovery, and policy-gated tool calls are implemented for `stdio` and HTTP(S) transports. Voice settings and flags are configurable, but speech recognition, audio capture, speech playback, and the user-facing listening/speaking flow remain future work. Broader platform/application compatibility coverage is also not yet demonstrated.
 
 ## Phase 7 — Optional shared learning and distribution
 

@@ -43,7 +43,12 @@ impl ExecutionTrace {
         Self::default()
     }
 
-    pub fn record(&mut self, stage: LifecycleStage, status: StageStatus, message: impl Into<String>) {
+    pub fn record(
+        &mut self,
+        stage: LifecycleStage,
+        status: StageStatus,
+        message: impl Into<String>,
+    ) {
         let timestamp_unix_seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -59,10 +64,7 @@ impl ExecutionTrace {
     pub fn print_summary(&self) {
         eprintln!("Execution trace:");
         for event in &self.events {
-            eprintln!(
-                "  [{:?}/{:?}] {}",
-                event.stage, event.status, event.message
-            );
+            eprintln!("  [{:?}/{:?}] {}", event.stage, event.status, event.message);
         }
     }
 }

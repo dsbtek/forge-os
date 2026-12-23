@@ -9,15 +9,18 @@ pub fn validate_plan(plan: &PlanResponse) -> Result<()> {
         bail!("Plan summary must not be empty");
     }
     if plan.summary.len() > 1000
-        || plan.steps.iter().any(|step| {
-            step.description.trim().is_empty() || step.description.len() > 1000
-        })
-        || plan.success_criteria.iter().any(|criterion| {
-            criterion.trim().is_empty() || criterion.len() > 500
-        })
-        || plan.clarifying_questions.iter().any(|question| {
-            question.trim().is_empty() || question.len() > 500
-        })
+        || plan
+            .steps
+            .iter()
+            .any(|step| step.description.trim().is_empty() || step.description.len() > 1000)
+        || plan
+            .success_criteria
+            .iter()
+            .any(|criterion| criterion.trim().is_empty() || criterion.len() > 500)
+        || plan
+            .clarifying_questions
+            .iter()
+            .any(|question| question.trim().is_empty() || question.len() > 500)
     {
         bail!("Plan contains empty or oversized text fields");
     }
@@ -116,8 +119,7 @@ pub fn validate_plan_for_task(task: &str, plan: &PlanResponse) -> Result<()> {
         .any(|phrase| task_lower.contains(phrase));
     if navigation_requested
         && !plan.steps.iter().any(|step| {
-            step.application == Application::Firefox
-                && step.operation == Operation::BrowserNavigate
+            step.application == Application::Firefox && step.operation == Operation::BrowserNavigate
         })
     {
         bail!("Plan omitted the requested Firefox navigation step");
@@ -134,9 +136,7 @@ fn contains_http_url(task: &str) -> bool {
             )
         });
         reqwest::Url::parse(candidate)
-            .map(|url| {
-                matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
-            })
+            .map(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
             .unwrap_or(false)
     })
 }
@@ -210,9 +210,7 @@ mod tests {
 
     #[test]
     fn asks_for_missing_navigation_url() {
-        let question = missing_required_input(
-            "Open Firefox and navigate to the page I specify",
-        );
+        let question = missing_required_input("Open Firefox and navigate to the page I specify");
         assert_eq!(
             question.as_deref(),
             Some("What full URL should I open in Firefox?")

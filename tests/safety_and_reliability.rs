@@ -1,7 +1,8 @@
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -24,6 +25,25 @@ fn run_cli(xdg_home: &Path, args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap()
+}
+
+fn run_cli_in_workspace(xdg_home: &Path, workspace: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_forgeos-agent-cli"))
+        .env("XDG_DATA_HOME", xdg_home)
+        .current_dir(workspace)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
 }
 
 fn write_json(dir: &Path, name: &str, value: &Value) -> PathBuf {
@@ -78,7 +98,7 @@ fn coding_skill() -> Value {
         "steps": [{
             "id": "read-module",
             "operation": "workspace.read",
-            "parameters": {},
+            "parameters": {"path": "src/main.rs"},
             "max_retries": 0
         }],
         "verification": [{
@@ -97,25 +117,48 @@ fn eval_dynamic_skill_retrieval_and_version_rollback() {
     let web_v2 = write_json(&xdg, "web-2.json", &browsing_skill("2.0.0"));
     let code_v1 = write_json(&xdg, "code-1.json", &coding_skill());
 
-    assert!(run_cli(&xdg, &["install-skill", web_v1.to_str().unwrap()]).status.success());
+    assert!(run_cli(&xdg, &["install-skill", web_v1.to_str().unwrap()])
+        .status
+        .success());
     // Overwriting existing version must fail.
-    assert!(!run_cli(&xdg, &["install-skill", web_v1.to_str().unwrap()]).status.success());
-    assert!(run_cli(&xdg, &["install-skill", web_v2.to_str().unwrap()]).status.success());
-    assert!(run_cli(&xdg, &["install-skill", code_v1.to_str().unwrap()]).status.success());
+    assert!(!run_cli(&xdg, &["install-skill", web_v1.to_str().unwrap()])
+        .status
+        .success());
+    assert!(run_cli(&xdg, &["install-skill", web_v2.to_str().unwrap()])
+        .status
+        .success());
+    assert!(run_cli(&xdg, &["install-skill", code_v1.to_str().unwrap()])
+        .status
+        .success());
 
     // Activate v2 then roll back to v1.
-    assert!(run_cli(&xdg, &["activate-skill", "web.browse-internet", "2.0.0"]).status.success());
-    assert!(run_cli(&xdg, &["rollback-skill", "web.browse-internet"]).status.success());
+    assert!(
+        run_cli(&xdg, &["activate-skill", "web.browse-internet", "2.0.0"])
+            .status
+            .success()
+    );
+    assert!(run_cli(&xdg, &["rollback-skill", "web.browse-internet"])
+        .status
+        .success());
 
     // Retrieve browsing skill for an internet task.
-    let web_out = run_cli(&xdg, &["retrieve-skills", "Browse the internet for Rust docs"]);
+    let web_out = run_cli(
+        &xdg,
+        &[
+            "retrieve-skills",
+            "Browse the internet for a public website",
+        ],
+    );
     assert!(web_out.status.success());
     let web_hits: Vec<Value> = serde_json::from_slice(&web_out.stdout).unwrap();
     assert_eq!(web_hits[0]["id"], "web.browse-internet");
     assert_eq!(web_hits[0]["version"], "1.0.0");
 
     // Retrieve coding skill for a coding task.
-    let code_out = run_cli(&xdg, &["retrieve-skills", "Refactor a Rust module and tests"]);
+    let code_out = run_cli(
+        &xdg,
+        &["retrieve-skills", "Refactor a Rust module and tests"],
+    );
     assert!(code_out.status.success());
     let code_hits: Vec<Value> = serde_json::from_slice(&code_out.stdout).unwrap();
     assert_eq!(code_hits[0]["id"], "coding.rust-refactor");
@@ -153,12 +196,234 @@ fn eval_rejects_malformed_skills_and_unimplemented_execution() {
             "limitations": ["None"]
         }),
     );
-    assert!(!run_cli(&xdg, &["validate-skill", bad_skill.to_str().unwrap()]).status.success());
+    assert!(
+        !run_cli(&xdg, &["validate-skill", bad_skill.to_str().unwrap()])
+            .status
+            .success()
+    );
 
-    // Coding skill validates structurally, but run-skill rejects unimplemented execution.
+    // Coding skill validates structurally; workspace writes are still unsupported.
     let code_v1 = write_json(&xdg, "code-1.json", &coding_skill());
-    assert!(run_cli(&xdg, &["validate-skill", code_v1.to_str().unwrap()]).status.success());
-    assert!(!run_cli(&xdg, &["run-skill", code_v1.to_str().unwrap(), "https://example.com"]).status.success());
+    assert!(
+        run_cli(&xdg, &["validate-skill", code_v1.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let mut write_skill = coding_skill();
+    write_skill["steps"][0]["operation"] = json!("workspace.write");
+    write_skill["steps"][0]["parameters"] = json!({});
+    let write_path = write_json(&xdg, "write-1.json", &write_skill);
+    assert!(!run_cli(&xdg, &["run-skill", write_path.to_str().unwrap()])
+        .status
+        .success());
+
+    fs::remove_dir_all(xdg).unwrap();
+}
+
+#[test]
+fn eval_workspace_read_is_policy_gated_bounded_and_json_escaped() {
+    let xdg = isolated_xdg_dir();
+    let workspace = xdg.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(
+        workspace.join("notes.txt"),
+        "first line\n\u{001b}[31mred\u{001b}[0m",
+    )
+    .unwrap();
+
+    let policy_dir = xdg.join("forgeos");
+    fs::create_dir_all(&policy_dir).unwrap();
+    let policy_path = policy_dir.join("tool-policy.json");
+    fs::write(
+        &policy_path,
+        br#"{"format_version":1,"tools":{"workspace.read":"auto"}}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let manifest = json!({
+        "format_version": 1,
+        "id": "workspace.read-notes",
+        "version": "1.0.0",
+        "name": "Read workspace notes",
+        "description": "Read a bounded UTF-8 text file.",
+        "platforms": ["linux"],
+        "applications": [],
+        "preconditions": ["The requested file is in the workspace."],
+        "capabilities": ["workspace.read"],
+        "steps": [{
+            "id": "read-notes",
+            "operation": "workspace.read",
+            "parameters": {"path": "notes.txt"},
+            "max_retries": 0
+        }],
+        "verification": [{
+            "id": "notes-exist",
+            "condition": "file_exists",
+            "parameters": {"path": workspace.join("notes.txt").to_str().unwrap()}
+        }],
+        "limitations": ["Read-only and limited to the active workspace."]
+    });
+    let manifest_path = write_json(&xdg, "workspace-read.json", &manifest);
+    let output = run_cli_in_workspace(
+        &xdg,
+        &workspace,
+        &["run-skill", manifest_path.to_str().unwrap()],
+        "y\n",
+    );
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("JSON-escaped UTF-8"));
+    assert!(stdout.contains(r#""first line\n\u001b[31mred\u001b[0m""#));
+    assert!(!stdout.contains('\u{001b}'));
+
+    fs::remove_dir_all(xdg).unwrap();
+}
+
+#[test]
+fn eval_workspace_write_requires_approval_and_never_overwrites() {
+    let xdg = isolated_xdg_dir();
+    let workspace = xdg.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+
+    let mut manifest = json!({
+        "format_version": 1,
+        "id": "workspace.create-note",
+        "version": "1.0.0",
+        "name": "Create a workspace note",
+        "description": "Create a new bounded UTF-8 text file.",
+        "platforms": ["linux"],
+        "applications": [],
+        "preconditions": ["The target file does not exist."],
+        "capabilities": ["workspace.write"],
+        "steps": [{
+            "id": "create-note",
+            "operation": "workspace.write",
+            "parameters": {"path": "created.txt", "contents": "generated\ntext"},
+            "max_retries": 0
+        }],
+        "verification": [{
+            "id": "note-created",
+            "condition": "file_exists",
+            "parameters": {"path": workspace.join("created.txt").to_str().unwrap()}
+        }],
+        "limitations": ["Creates a new file in the workspace root; never overwrites."]
+    });
+    let manifest_path = write_json(&xdg, "workspace-write.json", &manifest);
+    let args = ["run-skill", manifest_path.to_str().unwrap()];
+
+    let default_denied = run_cli_in_workspace(&xdg, &workspace, &args, "y\n");
+    assert!(!default_denied.status.success());
+    assert!(String::from_utf8_lossy(&default_denied.stderr).contains("workspace.write"));
+    assert!(!workspace.join("created.txt").exists());
+
+    let policy_dir = xdg.join("forgeos");
+    fs::create_dir_all(&policy_dir).unwrap();
+    let policy_path = policy_dir.join("tool-policy.json");
+    fs::write(
+        &policy_path,
+        br#"{"format_version":1,"tools":{"workspace.write":"ask"}}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let first_run = run_cli_in_workspace(&xdg, &workspace, &args, "y\ny\n");
+    assert!(
+        first_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first_run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first_run.stderr).contains(r#""generated\ntext""#));
+    assert_eq!(
+        fs::read(workspace.join("created.txt")).unwrap(),
+        b"generated\ntext"
+    );
+
+    manifest["steps"][0]["parameters"]["contents"] = json!("replacement");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let second_run = run_cli_in_workspace(&xdg, &workspace, &args, "y\ny\n");
+    assert!(second_run.status.success());
+    assert_eq!(
+        fs::read(workspace.join("created.txt")).unwrap(),
+        b"generated\ntext"
+    );
+    assert!(String::from_utf8_lossy(&second_run.stdout).contains("Failed"));
+
+    fs::remove_dir_all(xdg).unwrap();
+}
+
+#[test]
+fn eval_ui_activate_is_policy_gated_and_requires_separate_inspection_consent() {
+    let xdg = isolated_xdg_dir();
+    let workspace = xdg.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let manifest = json!({
+        "format_version": 1,
+        "id": "firefox.activate-save",
+        "version": "1.0.0",
+        "name": "Activate a Firefox button",
+        "description": "Activate one exact accessible button in Firefox.",
+        "platforms": ["linux"],
+        "applications": ["firefox"],
+        "preconditions": ["Firefox is open and the intended window is active."],
+        "capabilities": ["ui.activate", "ui.observe"],
+        "steps": [{
+            "id": "activate-save",
+            "operation": "ui.activate",
+            "parameters": {"application": "firefox", "name": "Save"},
+            "max_retries": 0
+        }],
+        "verification": [{
+            "id": "saved-file",
+            "condition": "file_exists",
+            "parameters": {"path": workspace.join("saved.txt").to_str().unwrap()}
+        }],
+        "limitations": ["Activates only a uniquely named visible enabled button."]
+    });
+    let manifest_path = write_json(&xdg, "ui-activate.json", &manifest);
+    let args = ["run-skill", manifest_path.to_str().unwrap()];
+
+    let default_denied = run_cli_in_workspace(&xdg, &workspace, &args, "y\ny\n");
+    assert!(!default_denied.status.success());
+    assert!(String::from_utf8_lossy(&default_denied.stderr).contains("ui.activate"));
+
+    let policy_dir = xdg.join("forgeos");
+    fs::create_dir_all(&policy_dir).unwrap();
+    let policy_path = policy_dir.join("tool-policy.json");
+    fs::write(
+        &policy_path,
+        br#"{"format_version":1,"tools":{"ui.activate":"ask","ui.observe":"ask"}}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let declined = run_cli_in_workspace(&xdg, &workspace, &args, "y\ny\nn\n");
+    assert!(
+        declined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&declined.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&declined.stderr);
+    assert!(stderr.contains("Inspect accessible names and roles"));
+    assert!(stderr.contains("Authorize step 'activate-save' (ui.activate)"));
+    assert!(String::from_utf8_lossy(&declined.stdout).contains("Cancelled"));
 
     fs::remove_dir_all(xdg).unwrap();
 }
@@ -172,9 +437,15 @@ fn eval_policy_defaults_and_history_retention() {
     let stdout = String::from_utf8_lossy(&policy_out.stdout);
     assert!(!stdout.contains("auto"));
 
-    assert!(run_cli(&xdg, &["history", "retention", "30"]).status.success());
-    assert!(!run_cli(&xdg, &["history", "retention", "0"]).status.success());
-    assert!(run_cli(&xdg, &["history", "retention", "none"]).status.success());
+    assert!(run_cli(&xdg, &["history", "retention", "30"])
+        .status
+        .success());
+    assert!(!run_cli(&xdg, &["history", "retention", "0"])
+        .status
+        .success());
+    assert!(run_cli(&xdg, &["history", "retention", "none"])
+        .status
+        .success());
 
     fs::remove_dir_all(xdg).unwrap();
 }
@@ -194,7 +465,14 @@ fn eval_voice_and_mcp_registration_and_policy() {
 
     assert!(run_cli(
         &xdg,
-        &["mcp", "add-stdio", "slack", "npx", "-y", "@modelcontextprotocol/server-slack"]
+        &[
+            "mcp",
+            "add-stdio",
+            "slack",
+            "npx",
+            "-y",
+            "@modelcontextprotocol/server-slack"
+        ]
     )
     .status
     .success());

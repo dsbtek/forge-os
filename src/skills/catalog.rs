@@ -23,8 +23,9 @@ pub fn catalog() -> Vec<SkillInfo> {
         },
         SkillInfo {
             operation: Operation::UiActivate,
-            description: "Propose activating a specifically identified UI control",
-            implemented: false,
+            description:
+                "Activate a uniquely named visible enabled button through its accessibility click action",
+            implemented: true,
         },
         SkillInfo {
             operation: Operation::UiTypeText,
@@ -53,13 +54,15 @@ pub fn catalog() -> Vec<SkillInfo> {
         },
         SkillInfo {
             operation: Operation::WorkspaceRead,
-            description: "Propose reading files in the active workspace",
-            implemented: false,
+            description:
+                "Read a bounded UTF-8 text file in the active workspace after confirmation",
+            implemented: true,
         },
         SkillInfo {
             operation: Operation::WorkspaceWrite,
-            description: "Propose writing or updating files in the active workspace after diff review",
-            implemented: false,
+            description:
+                "Create a bounded UTF-8 file in the workspace root; never overwrite existing files",
+            implemented: true,
         },
     ]
 }

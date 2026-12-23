@@ -153,7 +153,10 @@ fn list_teaching_drafts_at(directory: &Path) -> Result<Vec<TeachingDraftSummary>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
             return Err(error).with_context(|| {
-                format!("Could not inspect teaching-draft directory {}", directory.display())
+                format!(
+                    "Could not inspect teaching-draft directory {}",
+                    directory.display()
+                )
             })
         }
     };
@@ -169,9 +172,12 @@ fn list_teaching_drafts_at(directory: &Path) -> Result<Vec<TeachingDraftSummary>
     }
 
     let mut summaries = Vec::new();
-    for entry in fs::read_dir(directory)
-        .with_context(|| format!("Could not read teaching-draft directory {}", directory.display()))?
-    {
+    for entry in fs::read_dir(directory).with_context(|| {
+        format!(
+            "Could not read teaching-draft directory {}",
+            directory.display()
+        )
+    })? {
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -247,7 +253,10 @@ fn load_draft_file(path: &Path) -> Result<TeachingDraft> {
     let draft: TeachingDraft = serde_json::from_slice(&contents)
         .with_context(|| format!("Teaching draft {} is not valid JSON", path.display()))?;
     if draft.format_version != DRAFT_FORMAT_VERSION || draft.executable {
-        bail!("Teaching draft {} has invalid version or executable flag", path.display());
+        bail!(
+            "Teaching draft {} has invalid version or executable flag",
+            path.display()
+        );
     }
     Ok(draft)
 }

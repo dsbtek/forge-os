@@ -15,9 +15,7 @@ use crate::storage::{create_private_file, data_home_directory, ensure_private_di
 const POLICY_FORMAT_VERSION: u32 = 1;
 const MAX_POLICY_FILE_BYTES: usize = 32 * 1024;
 
-#[derive(
-    Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize, ValueEnum,
-)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize, ValueEnum)]
 pub enum ToolId {
     #[value(name = "app.launch")]
     #[serde(rename = "app.launch")]
@@ -277,8 +275,7 @@ fn save_store(path: &Path, store: &ToolPolicyStore) -> Result<()> {
         .parent()
         .context("Tool policy file path has no parent directory")?;
     ensure_private_directory(directory, "tool policy")?;
-    let contents =
-        serde_json::to_vec_pretty(store).context("Could not serialize tool policy")?;
+    let contents = serde_json::to_vec_pretty(store).context("Could not serialize tool policy")?;
     if contents.len() > MAX_POLICY_FILE_BYTES {
         bail!("Tool policy file would exceed the {MAX_POLICY_FILE_BYTES}-byte limit");
     }
@@ -287,10 +284,7 @@ fn save_store(path: &Path, store: &ToolPolicyStore) -> Result<()> {
     let (temporary_path, mut file) = (0..32)
         .find_map(|_| {
             let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let temp_path = directory.join(format!(
-                ".tool-policy-{}-{id}.tmp",
-                std::process::id()
-            ));
+            let temp_path = directory.join(format!(".tool-policy-{}-{id}.tmp", std::process::id()));
             match create_private_file(&temp_path) {
                 Ok(file) => Some(Ok((temp_path, file))),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
@@ -337,8 +331,7 @@ mod tests {
     };
 
     use super::{
-        authorize_tool_at, mode_for_at, reset_at, set_mode_at, status_at, ToolApprovalMode,
-        ToolId,
+        authorize_tool_at, mode_for_at, reset_at, set_mode_at, status_at, ToolApprovalMode, ToolId,
     };
 
     fn test_policy_path() -> PathBuf {
@@ -365,6 +358,10 @@ mod tests {
         );
         assert_eq!(
             mode_for_at(&path, ToolId::WebSearch).unwrap(),
+            ToolApprovalMode::Disabled
+        );
+        assert_eq!(
+            mode_for_at(&path, ToolId::WorkspaceRead).unwrap(),
             ToolApprovalMode::Disabled
         );
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
