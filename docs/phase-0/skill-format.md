@@ -99,6 +99,8 @@ For the first browser-navigation manifest supported by the runtime, `browser.nav
 
 The runtime also supports `window_title_matches` for one declared Firefox or LibreOffice Writer application. It requires exactly `application` and `title` parameters, a bounded exact title, and the `ui.observe` capability; the check uses the selected application's active window and requires observation policy authorization.
 
+The runtime supports `url_origin_matches` for a declared Firefox application using exactly `{"url_ref":"task.url"}` and the `ui.observe` capability. It compares scheme, host, and effective port from the bounded address-bar value, ignoring path, query, and fragment; navigation workflows must still include exact URL verification.
+
 ## Validation and execution rules
 
 - Reject unknown fields and unsupported operations; do not ignore them.

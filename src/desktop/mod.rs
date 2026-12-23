@@ -22,6 +22,25 @@ pub(crate) fn window_title_matches(actual_title: &str, expected_title: &str) -> 
     actual_title == expected_title
 }
 
+pub(crate) fn navigation_origin_matches(expected_url: &str, observed_url: &str) -> bool {
+    let Ok(expected_url) = normalize_navigation_url(expected_url) else {
+        return false;
+    };
+    let Ok(observed_url) = normalize_navigation_url(observed_url.trim()) else {
+        return false;
+    };
+    let Ok(expected) = reqwest::Url::parse(&expected_url) else {
+        return false;
+    };
+    let Ok(observed) = reqwest::Url::parse(&observed_url) else {
+        return false;
+    };
+
+    expected.scheme() == observed.scheme()
+        && expected.host_str() == observed.host_str()
+        && expected.port_or_known_default() == observed.port_or_known_default()
+}
+
 fn validate_accessible_name(name: &str, description: &str) -> Result<()> {
     if name.trim().is_empty()
         || name.chars().count() > MAX_ACCESSIBLE_BUTTON_NAME_CHARS
@@ -165,7 +184,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{
     activate_button, launch, navigate, observe, record_teaching, type_text, verify_navigation,
-    verify_window_title, wait_for_active_window,
+    verify_navigation_origin, verify_window_title, wait_for_active_window,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -180,6 +199,11 @@ pub fn navigate(_url: &str) -> Result<u32> {
 
 #[cfg(not(target_os = "linux"))]
 pub async fn verify_navigation(_expected_url: &str) -> Result<NavigationVerification> {
+    bail!("Firefox accessibility verification is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn verify_navigation_origin(_expected_url: &str) -> Result<NavigationVerification> {
     bail!("Firefox accessibility verification is currently supported only on Linux")
 }
 
@@ -242,7 +266,7 @@ pub struct SemanticEvent {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_navigation_url, validate_accessible_button_name,
+        navigation_origin_matches, normalize_navigation_url, validate_accessible_button_name,
         validate_accessible_text_entry_name, validate_ui_text, validate_window_title,
         window_title_matches, MAX_UI_TEXT_BYTES,
     };
@@ -256,6 +280,38 @@ mod tests {
         assert!(normalize_navigation_url("file:///etc/passwd").is_err());
         assert!(normalize_navigation_url("https://user:secret@example.com").is_err());
         assert!(normalize_navigation_url("https://").is_err());
+    }
+
+    #[test]
+    fn navigation_origin_matching_ignores_path_but_checks_scheme_host_and_port() {
+        assert!(navigation_origin_matches(
+            "https://example.com/requested/path?private=value",
+            "https://example.com/different/path#fragment"
+        ));
+        assert!(navigation_origin_matches(
+            "https://example.com/path",
+            "https://example.com:443/other"
+        ));
+        assert!(!navigation_origin_matches(
+            "https://example.com/path",
+            "http://example.com/path"
+        ));
+        assert!(!navigation_origin_matches(
+            "https://example.com/path",
+            "https://example.com:444/path"
+        ));
+        assert!(!navigation_origin_matches(
+            "https://example.com/path",
+            "https://example.com.attacker.test/path"
+        ));
+        assert!(!navigation_origin_matches(
+            "https://example.com/path",
+            "file:///etc/passwd"
+        ));
+        assert!(!navigation_origin_matches(
+            "https://example.com/path",
+            "https://user:secret@example.com/path"
+        ));
     }
 
     #[test]

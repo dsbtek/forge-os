@@ -5,8 +5,8 @@ use super::LaunchTarget;
 
 mod accessibility;
 pub use accessibility::{
-    activate_button, observe, record_teaching, type_text, verify_navigation, verify_window_title,
-    wait_for_active_window,
+    activate_button, observe, record_teaching, type_text, verify_navigation,
+    verify_navigation_origin, verify_window_title, wait_for_active_window,
 };
 
 struct LaunchSpec {

@@ -63,6 +63,48 @@ where
                 }),
             }
         }
+        VerificationCondition::UrlOriginMatches => {
+            if verification.parameters.len() != 1
+                || verification
+                    .parameters
+                    .get("url_ref")
+                    .and_then(|value| value.as_str())
+                    != Some("task.url")
+            {
+                bail!("url_origin_matches must use only the 'url_ref': 'task.url' parameter");
+            }
+            let expected_url = task_url.context("url_origin_matches requires a task URL")?;
+            desktop::normalize_navigation_url(expected_url)?;
+            let summary = "Verify Firefox address bar origin matches the task URL origin";
+            let authorized = tool_config::authorize_tool(ToolId::UiObserve, summary, || {
+                confirm_observation_fn(summary)
+            })?;
+            if !authorized {
+                return Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Skipped,
+                    detail: "URL-origin verification declined by user".to_owned(),
+                });
+            }
+            match desktop::verify_navigation_origin(expected_url).await? {
+                NavigationVerification::Verified => Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Verified,
+                    detail: "Firefox address-bar origin matches the task URL origin".to_owned(),
+                }),
+                NavigationVerification::Mismatch => Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Failed,
+                    detail: "Firefox address-bar origin did not match the task URL origin"
+                        .to_owned(),
+                }),
+                NavigationVerification::AddressBarNotFound => Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Failed,
+                    detail: "Firefox accessible address bar could not be identified".to_owned(),
+                }),
+            }
+        }
         VerificationCondition::WindowTitleMatches => {
             let (target, expected_title) = parse_window_title_verification(verification)?;
             let summary = format!(
@@ -108,7 +150,7 @@ where
                 .context("file_exists verification requires a 'path' string parameter")?;
             verify_regular_file_exists(&verification.id, Path::new(path))
         }
-        VerificationCondition::UrlOriginMatches | VerificationCondition::DocumentTextContains => {
+        VerificationCondition::DocumentTextContains => {
             bail!(
                 "Verification condition {:?} is not implemented by the current runtime",
                 verification.condition

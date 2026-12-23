@@ -73,10 +73,10 @@ pub fn validate_executable_manifest(manifest: &SkillManifest) -> Result<()> {
     for check in &manifest.verification {
         match check.condition {
             VerificationCondition::UrlExactMatches
+            | VerificationCondition::UrlOriginMatches
             | VerificationCondition::FileExists
             | VerificationCondition::WindowTitleMatches => {}
-            VerificationCondition::UrlOriginMatches
-            | VerificationCondition::DocumentTextContains => {
+            VerificationCondition::DocumentTextContains => {
                 bail!(
                     "Skill verification '{}' uses condition {:?}, which is not yet executable by the runtime",
                     check.id,

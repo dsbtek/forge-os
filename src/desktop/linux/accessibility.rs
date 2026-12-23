@@ -19,8 +19,8 @@ use tokio::{
 };
 
 use crate::desktop::{
-    LaunchTarget, NavigationVerification, Observation, ObservedNode, SemanticEvent,
-    MAX_SEMANTIC_EVENTS,
+    navigation_origin_matches, LaunchTarget, NavigationVerification, Observation, ObservedNode,
+    SemanticEvent, MAX_SEMANTIC_EVENTS,
 };
 
 const MAX_DEPTH: usize = 5;
@@ -56,9 +56,21 @@ pub async fn type_text(target: LaunchTarget, name: &str, text: &str) -> Result<(
 }
 
 pub async fn verify_navigation(expected_url: &str) -> Result<NavigationVerification> {
-    timeout(OBSERVATION_TIMEOUT, verify_navigation_inner(expected_url))
-        .await
-        .context("Firefox URL-bar verification timed out after 10 seconds")?
+    timeout(
+        OBSERVATION_TIMEOUT,
+        verify_navigation_inner(expected_url, false),
+    )
+    .await
+    .context("Firefox URL-bar verification timed out after 10 seconds")?
+}
+
+pub async fn verify_navigation_origin(expected_url: &str) -> Result<NavigationVerification> {
+    timeout(
+        OBSERVATION_TIMEOUT,
+        verify_navigation_inner(expected_url, true),
+    )
+    .await
+    .context("Firefox URL-origin verification timed out after 10 seconds")?
 }
 
 pub async fn verify_window_title(target: LaunchTarget, expected_title: &str) -> Result<bool> {
@@ -97,7 +109,10 @@ pub async fn wait_for_active_window(target: LaunchTarget, max_wait: Duration) ->
     }
 }
 
-async fn verify_navigation_inner(expected_url: &str) -> Result<NavigationVerification> {
+async fn verify_navigation_inner(
+    expected_url: &str,
+    origin_only: bool,
+) -> Result<NavigationVerification> {
     let connection = AccessibilityConnection::new()
         .await
         .context("Could not connect to the Linux accessibility bus")?;
@@ -150,7 +165,12 @@ async fn verify_navigation_inner(expected_url: &str) -> Result<NavigationVerific
                         .get_text(0, character_count)
                         .await
                         .context("Could not read Firefox address-bar text")?;
-                    if navigation_url_matches(expected_url, &value) {
+                    let matches = if origin_only {
+                        navigation_origin_matches(expected_url, &value)
+                    } else {
+                        navigation_url_matches(expected_url, &value)
+                    };
+                    if matches {
                         return Ok(NavigationVerification::Verified);
                     }
                 }

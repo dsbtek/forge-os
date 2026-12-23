@@ -363,6 +363,9 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
         if verification.condition == VerificationCondition::WindowTitleMatches {
             validate_window_title_verification(manifest, verification)?;
         }
+        if verification.condition == VerificationCondition::UrlOriginMatches {
+            validate_url_origin_verification(manifest, verification)?;
+        }
     }
     if manifest
         .steps
@@ -416,6 +419,32 @@ fn validate_window_title_verification(
         .and_then(Value::as_str)
         .context("window_title_matches requires an expected 'title' string parameter")?;
     crate::desktop::validate_window_title(title)
+}
+
+fn validate_url_origin_verification(
+    manifest: &SkillManifest,
+    verification: &SkillVerification,
+) -> Result<()> {
+    if verification.parameters.len() != 1
+        || verification
+            .parameters
+            .get("url_ref")
+            .and_then(Value::as_str)
+            != Some("task.url")
+    {
+        bail!("url_origin_matches must use only the 'url_ref': 'task.url' parameter");
+    }
+    if !manifest
+        .applications
+        .iter()
+        .any(|application| application == "firefox")
+    {
+        bail!("url_origin_matches requires Firefox to be a declared application");
+    }
+    if !manifest.capabilities.contains(&SkillCapability::UiObserve) {
+        bail!("url_origin_matches requires the declared 'ui.observe' capability");
+    }
+    Ok(())
 }
 
 fn validate_operation_compatibility(manifest: &SkillManifest, step: &SkillStep) -> Result<()> {
@@ -726,6 +755,37 @@ mod tests {
     fn navigation_skill_requires_exact_url_verification() {
         let mut manifest = valid_manifest();
         manifest["verification"][0]["condition"] = json!("url_origin_matches");
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+    }
+
+    #[test]
+    fn url_origin_verification_requires_task_url_firefox_and_observation() {
+        let mut manifest = valid_manifest();
+        manifest["steps"][0] = json!({
+            "id": "verify-origin",
+            "operation": "task.verify",
+            "parameters": {},
+            "max_retries": 0
+        });
+        manifest["verification"][0] = json!({
+            "id": "url-origin",
+            "condition": "url_origin_matches",
+            "parameters": {"url_ref": "task.url"}
+        });
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_ok());
+
+        manifest["verification"][0]["parameters"]["extra"] = json!(true);
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["verification"][0]["parameters"] = json!({"url_ref": "https://example.com"});
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["verification"][0]["parameters"] = json!({"url_ref": "task.url"});
+        manifest["capabilities"] = json!(["browser.navigate"]);
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["capabilities"] = json!(["ui.observe"]);
+        manifest["applications"] = json!(["libreoffice-writer"]);
         assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
     }
 

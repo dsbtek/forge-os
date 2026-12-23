@@ -578,6 +578,74 @@ fn eval_window_title_verification_requires_observation_consent() {
 }
 
 #[test]
+fn eval_url_origin_verification_requires_observation_consent_and_hides_url_details() {
+    let xdg = isolated_xdg_dir();
+    let workspace = xdg.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let manifest = json!({
+        "format_version": 1,
+        "id": "browser.verify-origin",
+        "version": "1.0.0",
+        "name": "Verify browser origin",
+        "description": "Check the active Firefox address-bar origin.",
+        "platforms": ["linux"],
+        "applications": ["firefox"],
+        "preconditions": ["The intended Firefox page is active."],
+        "capabilities": ["ui.observe"],
+        "steps": [{
+            "id": "verify-origin",
+            "operation": "task.verify",
+            "parameters": {},
+            "max_retries": 0
+        }],
+        "verification": [{
+            "id": "url-origin",
+            "condition": "url_origin_matches",
+            "parameters": {"url_ref": "task.url"}
+        }],
+        "limitations": ["Checks only the scheme, host, and effective port."]
+    });
+    let manifest_path = write_json(&xdg, "url-origin.json", &manifest);
+    let policy_dir = xdg.join("forgeos");
+    fs::create_dir_all(&policy_dir).unwrap();
+    let policy_path = policy_dir.join("tool-policy.json");
+    fs::write(
+        &policy_path,
+        br#"{"format_version":1,"tools":{"ui.observe":"ask"}}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let task_url = "https://example.test/private/path?token=secret";
+    let declined = run_cli_in_workspace(
+        &xdg,
+        &workspace,
+        &["run-skill", manifest_path.to_str().unwrap(), task_url],
+        "y\nn\n",
+    );
+    assert!(
+        declined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&declined.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&declined.stderr);
+    assert!(stderr.contains("address bar origin matches the task URL origin"));
+    assert!(stderr.contains("Read bounded accessibility state"));
+    let stdout = String::from_utf8_lossy(&declined.stdout);
+    assert!(stdout.contains("VerificationDeclined"));
+    assert!(!stdout.contains("/private/path"));
+    assert!(!stdout.contains("token=secret"));
+    assert!(!stderr.contains("/private/path"));
+    assert!(!stderr.contains("token=secret"));
+
+    fs::remove_dir_all(xdg).unwrap();
+}
+
+#[test]
 fn eval_policy_defaults_and_history_retention() {
     let xdg = isolated_xdg_dir();
 
