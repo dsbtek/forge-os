@@ -150,6 +150,52 @@ Phase 0 produces specifications; it does not yet enable desktop observation or a
 - No candidate skill is installed without integrity verification and local policy checks.
 - Releases can be halted and rolled back without requiring a healthy cloud service.
 
+## Desktop dashboard and ambient interface delivery
+
+This cross-cutting implementation track translates the [technical design proposal](./ForgeOS_Technical_Design_Document.md) and its [desktop dashboard](./ForgeOS%20AI%20Desktop%20Dashboard.png) and [futuristic dashboard](./ForgeOS%20Futuristic%20AI%20Dashboard.png) concepts into incremental work. The concepts are visual references, not evidence of existing functionality: the repository remains CLI-first, and the background service, UI IPC, Tauri dashboard, and ambient interface are not implemented. The metrics, memory counts, model status, and cloud-learning state shown in the images are illustrative and must never be presented as live product data without a real, authorized source.
+
+### Stage 1 — Runtime service and UI contract
+
+- Build on Phase 1's task lifecycle and Phase 2's application interfaces: move task ownership, policy enforcement, memory access, and execution out of any UI process and into a user-session background service.
+- Define versioned, schema-validated IPC for task submission, status/events, cancellation, approvals, health, and UI navigation. Authenticate local clients and restrict access to the current user; do not expose an unauthenticated network listener.
+- Keep task execution alive when a dashboard window closes; closing the UI must not implicitly cancel a task. Provide explicit cancellation and graceful service shutdown.
+
+**Exit criteria:** the CLI and a prototype UI can use the same local service contract; authorization remains runtime-enforced; unauthorized or malformed IPC is rejected; and an active task remains observable and controllable after the UI closes and reopens.
+
+### Stage 2 — Ambient interaction and voice
+
+- After the runtime/service contract is stable, implement the compact overlay and optional tray/shortcut entry points where supported by the target desktop environment. Follow the technical design's voice lifecycle, with distinct idle, listening, transcription, planning, approval, execution, verification, speaking, cancellation, error, and completion states.
+- Provide text input as a first-class fallback, an editable transcript where speech recognition is used, and immediate, visible stop/mute/cancel and interrupt controls. Sensitive-action approval remains explicit and independent of wake-word detection.
+- Keep wake detection and supported speech processing local by default, request microphone permission explicitly, retain no raw audio by default, and report unavailable platform/audio features honestly. Reduce animation and resource use while idle or hidden.
+
+**Exit criteria:** users can tell when audio capture is active, stop it immediately, switch to typing, inspect task progress and approvals, and distinguish verified results from uncertain or failed outcomes; voice can be disabled independently of desktop action permissions.
+
+### Stage 3 — Text-first Tauri control center
+
+- Build the Tauri control center with Home task entry, service/model readiness, recent activity, and a Tasks view for active and historical runs.
+- Show the reviewed plan, current step, progress, approval requests, cancellation, final outcome, and verification evidence. Distinguish verified success, partial completion, decline, and failure; never display an attempted action as a confirmed result.
+- Make UI state a view of the runtime rather than a second source of task or policy state. Show unavailable or unsupported capabilities explicitly instead of rendering simulated status.
+
+**Exit criteria:** a user can submit a text task, inspect and approve or decline requested actions, follow progress, cancel it, and see an accurate final result through the UI while the CLI continues to work.
+
+### Stage 4 — Data-backed control-center sections
+
+- Add Skills, Memory, Learning, System, and Settings sections incrementally, backed by existing or separately implemented runtime APIs: skill versions/capabilities and tests; inspectable, searchable, correctable, and deletable local memory; learning and contribution status; model/integration/health diagnostics; and privacy, permission, voice, and update settings.
+- Keep private local memory, eligible contribution evidence, and shared skill releases visibly distinct. Contribution remains off unless explicitly enabled; provide preview, pending-queue controls, and clear/stop controls before any upload capability is exposed.
+- Display CPU/RAM, model health, counts, success rates, and other dashboard summaries only when measured and defined. Identify unavailable, stale, or unsupported measurements; do not invent values or imply that mockup examples are current statistics.
+
+**Exit criteria:** each displayed item has an identified data source and privacy scope; memory actions honor retention/deletion policy; contribution controls reflect actual policy and queue state; and unsupported functions cannot be mistaken for available controls.
+
+### Stage 5 — Integration, accessibility, and release validation
+
+- Apply the concepts' visual direction as a theme, not a substitute for usability: keyboard navigation, accessible labels and contrast, status icons/text in addition to color, and reduced-motion behavior are required.
+- Test service/UI continuity, permission-denial and cancellation flows, stale/disconnected service states, screen-reader/keyboard use, scaling/localization, and supported Linux desktop environments. Add platform-specific tray, shortcut, and overlay support only where validated.
+- Track false-success rate, cancellation latency, idle resource use, UI/service disconnects, and privacy-policy violations without collecting unnecessary personal content.
+
+**Exit criteria:** the UI reports runtime truth through supported IPC, safety-critical flows pass integration and accessibility checks, unsupported platform features are documented, and all dashboard metrics can be traced to privacy-reviewed sources.
+
+**Current status:** this delivery track is planned only. Existing CLI capabilities and settings are described in the phases above; they do not imply that the proposed service, dashboard sections, voice experience, or mockup widgets are available.
+
 ## Product measures
 
 Track a small set of measures across phases:
