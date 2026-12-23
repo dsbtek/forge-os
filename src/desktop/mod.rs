@@ -14,6 +14,14 @@ pub(crate) fn validate_accessible_text_entry_name(name: &str) -> Result<()> {
     validate_accessible_name(name, "Accessible text-entry field")
 }
 
+pub(crate) fn validate_window_title(title: &str) -> Result<()> {
+    validate_accessible_name(title, "Expected window title")
+}
+
+pub(crate) fn window_title_matches(actual_title: &str, expected_title: &str) -> bool {
+    actual_title == expected_title
+}
+
 fn validate_accessible_name(name: &str, description: &str) -> Result<()> {
     if name.trim().is_empty()
         || name.chars().count() > MAX_ACCESSIBLE_BUTTON_NAME_CHARS
@@ -157,7 +165,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{
     activate_button, launch, navigate, observe, record_teaching, type_text, verify_navigation,
-    wait_for_active_window,
+    verify_window_title, wait_for_active_window,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -173,6 +181,11 @@ pub fn navigate(_url: &str) -> Result<u32> {
 #[cfg(not(target_os = "linux"))]
 pub async fn verify_navigation(_expected_url: &str) -> Result<NavigationVerification> {
     bail!("Firefox accessibility verification is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn verify_window_title(_target: LaunchTarget, _expected_title: &str) -> Result<bool> {
+    bail!("Window-title verification is currently supported only on Linux")
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -230,7 +243,8 @@ pub struct SemanticEvent {
 mod tests {
     use super::{
         normalize_navigation_url, validate_accessible_button_name,
-        validate_accessible_text_entry_name, validate_ui_text, MAX_UI_TEXT_BYTES,
+        validate_accessible_text_entry_name, validate_ui_text, validate_window_title,
+        window_title_matches, MAX_UI_TEXT_BYTES,
     };
 
     #[test]
@@ -279,5 +293,20 @@ mod tests {
         assert!(validate_ui_text("safe\u{202e}text").is_err());
         assert!(validate_ui_text(&"x".repeat(MAX_UI_TEXT_BYTES)).is_ok());
         assert!(validate_ui_text(&"x".repeat(MAX_UI_TEXT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn window_title_validation_and_matching_are_exact_and_bounded() {
+        assert!(validate_window_title("Document - Writer").is_ok());
+        assert!(validate_window_title(" ").is_err());
+        assert!(validate_window_title("Document\nWriter").is_err());
+        assert!(validate_window_title("Document\u{202e}Writer").is_err());
+        assert!(validate_window_title(&"x".repeat(161)).is_err());
+
+        assert!(window_title_matches(
+            "Document - Writer",
+            "Document - Writer"
+        ));
+        assert!(!window_title_matches("Document - Writer", "Writer"));
     }
 }

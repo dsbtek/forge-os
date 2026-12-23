@@ -97,6 +97,8 @@ Shell commands, arbitrary scripts, credential access, deletion, and automatic fo
 
 For the first browser-navigation manifest supported by the runtime, `browser.navigate` must use `{"url_ref":"task.url"}` and include a `url_exact_matches` verification referencing the same task input. A manifest may be structurally valid but still contain operations the runtime cannot execute.
 
+The runtime also supports `window_title_matches` for one declared Firefox or LibreOffice Writer application. It requires exactly `application` and `title` parameters, a bounded exact title, and the `ui.observe` capability; the check uses the selected application's active window and requires observation policy authorization.
+
 ## Validation and execution rules
 
 - Reject unknown fields and unsupported operations; do not ignore them.

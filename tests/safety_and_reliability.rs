@@ -510,6 +510,74 @@ fn eval_ui_type_text_is_policy_gated_and_requires_separate_inspection_consent() 
 }
 
 #[test]
+fn eval_window_title_verification_requires_observation_consent() {
+    let xdg = isolated_xdg_dir();
+    let workspace = xdg.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let expected_title = "Draft - LibreOffice Writer";
+    let manifest = json!({
+        "format_version": 1,
+        "id": "writer.verify-window-title",
+        "version": "1.0.0",
+        "name": "Verify Writer window title",
+        "description": "Check the active Writer window title.",
+        "platforms": ["linux"],
+        "applications": ["libreoffice-writer"],
+        "preconditions": ["The intended Writer document is active."],
+        "capabilities": ["ui.observe"],
+        "steps": [{
+            "id": "verify-window",
+            "operation": "task.verify",
+            "parameters": {},
+            "max_retries": 0
+        }],
+        "verification": [{
+            "id": "window-title",
+            "condition": "window_title_matches",
+            "parameters": {
+                "application": "libreoffice-writer",
+                "title": expected_title
+            }
+        }],
+        "limitations": ["Checks only an exact active-window title."]
+    });
+    let manifest_path = write_json(&xdg, "window-title.json", &manifest);
+    let policy_dir = xdg.join("forgeos");
+    fs::create_dir_all(&policy_dir).unwrap();
+    let policy_path = policy_dir.join("tool-policy.json");
+    fs::write(
+        &policy_path,
+        br#"{"format_version":1,"tools":{"ui.observe":"ask"}}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let declined = run_cli_in_workspace(
+        &xdg,
+        &workspace,
+        &["run-skill", manifest_path.to_str().unwrap()],
+        "y\nn\n",
+    );
+    assert!(
+        declined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&declined.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&declined.stderr);
+    assert!(stderr.contains("window title exactly matches"));
+    assert!(stderr.contains("Read bounded accessibility state"));
+    let stdout = String::from_utf8_lossy(&declined.stdout);
+    assert!(stdout.contains("VerificationDeclined"));
+    assert!(!stdout.contains(expected_title));
+
+    fs::remove_dir_all(xdg).unwrap();
+}
+
+#[test]
 fn eval_policy_defaults_and_history_retention() {
     let xdg = isolated_xdg_dir();
 

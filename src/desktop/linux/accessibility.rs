@@ -61,6 +61,16 @@ pub async fn verify_navigation(expected_url: &str) -> Result<NavigationVerificat
         .context("Firefox URL-bar verification timed out after 10 seconds")?
 }
 
+pub async fn verify_window_title(target: LaunchTarget, expected_title: &str) -> Result<bool> {
+    crate::desktop::validate_window_title(expected_title)?;
+    timeout(
+        OBSERVATION_TIMEOUT,
+        verify_window_title_inner(target, expected_title),
+    )
+    .await
+    .context("Active-window title verification timed out after 10 seconds")?
+}
+
 /// Poll for an active window belonging to `target` up to `max_wait`, supporting Ctrl+C cancellation.
 pub async fn wait_for_active_window(target: LaunchTarget, max_wait: Duration) -> Result<bool> {
     let connection = AccessibilityConnection::new()
@@ -173,6 +183,25 @@ async fn verify_navigation_inner(expected_url: &str) -> Result<NavigationVerific
     } else {
         NavigationVerification::AddressBarNotFound
     })
+}
+
+async fn verify_window_title_inner(target: LaunchTarget, expected_title: &str) -> Result<bool> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let (_, active_window) = resolve_active_window(&connection, target).await?;
+    let proxy = active_window
+        .as_accessible_proxy(connection.connection())
+        .await
+        .context("Could not inspect the selected application's active window")?;
+    let actual_title = proxy
+        .name()
+        .await
+        .context("Could not read the selected application's active window title")?;
+    Ok(crate::desktop::window_title_matches(
+        &actual_title,
+        expected_title,
+    ))
 }
 
 async fn observe_inner(target: LaunchTarget) -> Result<Observation> {

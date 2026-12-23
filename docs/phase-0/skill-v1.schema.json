@@ -57,6 +57,23 @@
     {
       "if": {
         "properties": {
+          "verification": {
+            "contains": {
+              "properties": {"condition": {"const": "window_title_matches"}},
+              "required": ["condition"]
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "capabilities": {"contains": {"const": "ui.observe"}}
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
           "steps": {
             "contains": {
               "properties": {"operation": {"const": "ui.activate"}},

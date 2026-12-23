@@ -360,6 +360,9 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
                 verification.id
             );
         }
+        if verification.condition == VerificationCondition::WindowTitleMatches {
+            validate_window_title_verification(manifest, verification)?;
+        }
     }
     if manifest
         .steps
@@ -382,6 +385,37 @@ fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn validate_window_title_verification(
+    manifest: &SkillManifest,
+    verification: &SkillVerification,
+) -> Result<()> {
+    if verification.parameters.len() != 2 {
+        bail!("window_title_matches must use only 'application' and 'title' parameters");
+    }
+    let application = verification
+        .parameters
+        .get("application")
+        .and_then(Value::as_str)
+        .context("window_title_matches requires an 'application' string parameter")?;
+    if !matches!(application, "firefox" | "libreoffice-writer")
+        || !manifest
+            .applications
+            .iter()
+            .any(|declared| declared == application)
+    {
+        bail!("window_title_matches target must be an allow-listed, declared desktop application");
+    }
+    if !manifest.capabilities.contains(&SkillCapability::UiObserve) {
+        bail!("window_title_matches requires the declared 'ui.observe' capability");
+    }
+    let title = verification
+        .parameters
+        .get("title")
+        .and_then(Value::as_str)
+        .context("window_title_matches requires an expected 'title' string parameter")?;
+    crate::desktop::validate_window_title(title)
 }
 
 fn validate_operation_compatibility(manifest: &SkillManifest, step: &SkillStep) -> Result<()> {
@@ -768,6 +802,40 @@ mod tests {
 
         manifest["steps"][0]["max_retries"] = json!(0);
         manifest["steps"][0]["parameters"]["text"] = json!("line one\nline two");
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+    }
+
+    #[test]
+    fn window_title_verification_requires_declared_target_and_observation() {
+        let mut manifest = valid_manifest();
+        manifest["applications"] = json!(["firefox"]);
+        manifest["capabilities"] = json!(["ui.observe"]);
+        manifest["steps"][0] = json!({
+            "id": "verify-window",
+            "operation": "task.verify",
+            "parameters": {},
+            "max_retries": 0
+        });
+        manifest["verification"][0] = json!({
+            "id": "window-title",
+            "condition": "window_title_matches",
+            "parameters": {"application": "firefox", "title": "Mozilla Firefox"}
+        });
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_ok());
+
+        manifest["capabilities"] = json!([]);
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["capabilities"] = json!(["ui.observe"]);
+        manifest["verification"][0]["parameters"]["application"] = json!("libreoffice-writer");
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["verification"][0]["parameters"]["application"] = json!("firefox");
+        manifest["verification"][0]["parameters"]["unexpected"] = json!(true);
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
+
+        manifest["verification"][0]["parameters"] =
+            json!({"application": "firefox", "title": "unsafe\nwindow"});
         assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err());
     }
 

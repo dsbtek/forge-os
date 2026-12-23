@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 use anyhow::{bail, Context, Result};
 
 use crate::{
-    desktop::{self, NavigationVerification},
+    desktop::{self, LaunchTarget, NavigationVerification},
     policy::tool_config::{self, ToolId},
     skills::manifest::{SkillVerification, VerificationCondition},
 };
@@ -26,7 +26,7 @@ pub struct CheckOutcome {
 pub async fn run_check<F>(
     verification: &SkillVerification,
     task_url: Option<&str>,
-    confirm_url_fn: F,
+    confirm_observation_fn: F,
 ) -> Result<CheckOutcome>
 where
     F: FnOnce(&str) -> Result<bool>,
@@ -36,7 +36,7 @@ where
             let expected_url = task_url.context("url_exact_matches requires a task URL")?;
             let summary = format!("Verify Firefox address bar matches {expected_url}");
             let authorized = tool_config::authorize_tool(ToolId::UiObserve, &summary, || {
-                confirm_url_fn(expected_url)
+                confirm_observation_fn(&summary)
             })?;
             if !authorized {
                 return Ok(CheckOutcome {
@@ -63,6 +63,43 @@ where
                 }),
             }
         }
+        VerificationCondition::WindowTitleMatches => {
+            let (target, expected_title) = parse_window_title_verification(verification)?;
+            let summary = format!(
+                "Verify active {} window title exactly matches {}",
+                target.display_name(),
+                serde_json::to_string(expected_title)?
+            );
+            let authorized = tool_config::authorize_tool(ToolId::UiObserve, &summary, || {
+                confirm_observation_fn(&summary)
+            })?;
+            if !authorized {
+                return Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Skipped,
+                    detail: "Window-title verification declined by user".to_owned(),
+                });
+            }
+            if desktop::verify_window_title(target, expected_title).await? {
+                Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Verified,
+                    detail: format!(
+                        "Active {} window title exactly matches the expected title",
+                        target.display_name()
+                    ),
+                })
+            } else {
+                Ok(CheckOutcome {
+                    id: verification.id.clone(),
+                    status: CheckStatus::Failed,
+                    detail: format!(
+                        "Active {} window title did not exactly match the expected title",
+                        target.display_name()
+                    ),
+                })
+            }
+        }
         VerificationCondition::FileExists => {
             let path = verification
                 .parameters
@@ -71,15 +108,38 @@ where
                 .context("file_exists verification requires a 'path' string parameter")?;
             verify_regular_file_exists(&verification.id, Path::new(path))
         }
-        VerificationCondition::WindowTitleMatches
-        | VerificationCondition::UrlOriginMatches
-        | VerificationCondition::DocumentTextContains => {
+        VerificationCondition::UrlOriginMatches | VerificationCondition::DocumentTextContains => {
             bail!(
                 "Verification condition {:?} is not implemented by the current runtime",
                 verification.condition
             );
         }
     }
+}
+
+fn parse_window_title_verification(
+    verification: &SkillVerification,
+) -> Result<(LaunchTarget, &str)> {
+    if verification.parameters.len() != 2 {
+        bail!("window_title_matches must use only 'application' and 'title' parameters");
+    }
+    let application = verification
+        .parameters
+        .get("application")
+        .and_then(|value| value.as_str())
+        .context("window_title_matches requires an 'application' string parameter")?;
+    let target = match application {
+        "firefox" => LaunchTarget::Firefox,
+        "libreoffice-writer" => LaunchTarget::Writer,
+        other => bail!("Unsupported window-title verification target '{other}'"),
+    };
+    let expected_title = verification
+        .parameters
+        .get("title")
+        .and_then(|value| value.as_str())
+        .context("window_title_matches requires an expected 'title' string parameter")?;
+    desktop::validate_window_title(expected_title)?;
+    Ok((target, expected_title))
 }
 
 fn verify_regular_file_exists(id: &str, path: &Path) -> Result<CheckOutcome> {

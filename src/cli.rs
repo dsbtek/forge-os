@@ -633,7 +633,7 @@ async fn run_manifest_skill(
         &manifest,
         task_url,
         confirm_skill_step,
-        confirm_navigation_verification,
+        confirm_verification_observation,
     )
     .await;
 
@@ -843,6 +843,17 @@ fn confirm_history_clear() -> Result<bool> {
 fn confirm_navigation_verification(url: &str) -> Result<bool> {
     eprint!(
         "Inspect bounded Firefox accessibility roles and toolbar text-entry labels to locate its address bar, then read that value to compare it with {url}? Input labels and the address may contain private information. ForgeOS will not store or send them. [y/N] "
+    );
+    io::stderr().flush()?;
+
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(observation_confirmed(&response))
+}
+
+fn confirm_verification_observation(action: &str) -> Result<bool> {
+    eprint!(
+        "Read bounded accessibility state to {action}? Window titles or addresses may contain private information. ForgeOS will not store or send them. [y/N] "
     );
     io::stderr().flush()?;
 
