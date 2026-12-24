@@ -342,6 +342,26 @@ pub enum VoiceCommand {
     EnableTts,
     /// Disable text-to-voice spoken responses
     DisableTts,
+    /// Enable local wake-word detection independently of desktop action permissions
+    EnableWake,
+    /// Disable local wake-word detection
+    DisableWake,
+    /// Configure the local wake phrase (default: "Hey Forge")
+    SetWakePhrase {
+        /// Wake phrase text
+        phrase: String,
+    },
+    /// Mute microphone capture immediately
+    Mute,
+    /// Unmute microphone capture
+    Unmute,
+    /// Probe local audio capture, STT, and TTS backend availability
+    Capabilities,
+    /// Speak text using the local TTS engine (requires TTS enabled)
+    Speak {
+        /// Text to synthesize locally
+        text: String,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]

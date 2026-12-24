@@ -185,6 +185,44 @@ pub async fn run() -> Result<()> {
                 let cfg = voice::set_tts_enabled(false)?;
                 println!("{}", serde_json::to_string_pretty(&cfg)?);
             }
+            VoiceCommand::EnableWake => {
+                let cfg = voice::set_wake_enabled(true)?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            }
+            VoiceCommand::DisableWake => {
+                let cfg = voice::set_wake_enabled(false)?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            }
+            VoiceCommand::SetWakePhrase { phrase } => {
+                let cfg = voice::set_wake_phrase(&phrase)?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            }
+            VoiceCommand::Mute => {
+                let cfg = voice::set_muted(true)?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            }
+            VoiceCommand::Unmute => {
+                let cfg = voice::set_muted(false)?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            }
+            VoiceCommand::Capabilities => {
+                let caps = voice::pipeline::detect_voice_capabilities();
+                println!("{}", serde_json::to_string_pretty(&caps)?);
+            }
+            VoiceCommand::Speak { text } => {
+                let cfg = voice::status()?;
+                if !cfg.tts_enabled {
+                    anyhow::bail!(
+                        "Text-to-voice is disabled. Enable it with `forgeos voice enable-tts`."
+                    );
+                }
+                let tts = voice::pipeline::LocalSystemTts;
+                let out = voice::pipeline::TextToSpeech::synthesize(&tts, &text).await?;
+                println!(
+                    "Spoke {} character(s) via local backend '{}'.",
+                    out.spoken_chars, out.backend
+                );
+            }
         },
         Command::Mcp { action } => match action {
             McpCommand::List => {

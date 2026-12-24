@@ -31,6 +31,12 @@ pub enum IpcRequestKind {
     SkillList,
     #[serde(rename = "memory.search")]
     MemorySearch,
+    #[serde(rename = "voice.session.start")]
+    VoiceSessionStart,
+    #[serde(rename = "voice.session.stop")]
+    VoiceSessionStop,
+    #[serde(rename = "voice.status")]
+    VoiceStatus,
     #[serde(rename = "service.shutdown")]
     ServiceShutdown,
 }

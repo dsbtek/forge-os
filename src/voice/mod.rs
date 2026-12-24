@@ -8,10 +8,16 @@ use std::{
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+pub mod pipeline;
+
 use crate::storage::{create_private_file, data_home_directory, ensure_private_directory};
 
 const VOICE_FORMAT_VERSION: u32 = 1;
 const MAX_VOICE_CONFIG_BYTES: usize = 16 * 1024;
+
+fn default_wake_phrase() -> String {
+    pipeline::DEFAULT_WAKE_PHRASE.to_owned()
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +26,12 @@ pub struct VoiceConfig {
     pub stt_enabled: bool,
     pub tts_enabled: bool,
     pub retain_raw_audio: bool,
+    #[serde(default = "default_wake_phrase")]
+    pub wake_phrase: String,
+    #[serde(default)]
+    pub wake_enabled: bool,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 impl Default for VoiceConfig {
@@ -29,6 +41,9 @@ impl Default for VoiceConfig {
             stt_enabled: false,
             tts_enabled: false,
             retain_raw_audio: false,
+            wake_phrase: default_wake_phrase(),
+            wake_enabled: false,
+            muted: false,
         }
     }
 }
@@ -50,6 +65,34 @@ fn set_stt_enabled_at(path: &Path, enabled: bool) -> Result<VoiceConfig> {
 
 pub fn set_tts_enabled(enabled: bool) -> Result<VoiceConfig> {
     set_tts_enabled_at(&voice_config_path()?, enabled)
+}
+
+pub fn set_wake_enabled(enabled: bool) -> Result<VoiceConfig> {
+    let path = voice_config_path()?;
+    let mut cfg = load_config(&path)?;
+    cfg.wake_enabled = enabled;
+    save_config(&path, &cfg)?;
+    Ok(cfg)
+}
+
+pub fn set_wake_phrase(phrase: &str) -> Result<VoiceConfig> {
+    let trimmed = phrase.trim();
+    if trimmed.len() < 2 || trimmed.len() > 64 {
+        bail!("Wake phrase must be between 2 and 64 characters");
+    }
+    let path = voice_config_path()?;
+    let mut cfg = load_config(&path)?;
+    cfg.wake_phrase = trimmed.to_owned();
+    save_config(&path, &cfg)?;
+    Ok(cfg)
+}
+
+pub fn set_muted(muted: bool) -> Result<VoiceConfig> {
+    let path = voice_config_path()?;
+    let mut cfg = load_config(&path)?;
+    cfg.muted = muted;
+    save_config(&path, &cfg)?;
+    Ok(cfg)
 }
 
 fn set_tts_enabled_at(path: &Path, enabled: bool) -> Result<VoiceConfig> {

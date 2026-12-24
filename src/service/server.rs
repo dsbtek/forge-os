@@ -36,6 +36,7 @@ use crate::{
         retrieve_skills_v2, SkillV2Package,
     },
     storage::ensure_private_directory,
+    voice::{self, pipeline::VoiceSessionMachine},
 };
 
 use super::protocol::{
@@ -82,6 +83,7 @@ pub struct ServiceState {
     model: String,
     next_task_id: AtomicU64,
     tasks: Mutex<BTreeMap<String, ManagedTask>>,
+    voice_session: Mutex<VoiceSessionMachine>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -99,6 +101,7 @@ impl ServiceState {
             model,
             next_task_id: AtomicU64::new(1),
             tasks: Mutex::new(BTreeMap::new()),
+            voice_session: Mutex::new(VoiceSessionMachine::default()),
             shutdown,
         }
     }
@@ -320,6 +323,37 @@ impl ServiceState {
                     Ok(records) => IpcResponse::ok(req.request_id, json!({ "records": records })),
                     Err(err) => IpcResponse::err(req.request_id, err.to_string()),
                 }
+            }
+            IpcRequestKind::VoiceSessionStart => {
+                let cfg = match voice::status() {
+                    Ok(c) => c,
+                    Err(err) => return IpcResponse::err(req.request_id, err.to_string()),
+                };
+                let mut vm = self.voice_session.lock().unwrap();
+                vm.set_muted(cfg.muted);
+                match vm.start_listening(cfg.stt_enabled) {
+                    Ok(()) => IpcResponse::ok(
+                        req.request_id,
+                        json!({ "overlay": vm.overlay_state() }),
+                    ),
+                    Err(err) => IpcResponse::err(req.request_id, err.to_string()),
+                }
+            }
+            IpcRequestKind::VoiceSessionStop => {
+                let mut vm = self.voice_session.lock().unwrap();
+                vm.stop();
+                IpcResponse::ok(req.request_id, json!({ "overlay": vm.overlay_state() }))
+            }
+            IpcRequestKind::VoiceStatus => {
+                let vm = self.voice_session.lock().unwrap();
+                let caps = voice::pipeline::detect_voice_capabilities();
+                IpcResponse::ok(
+                    req.request_id,
+                    json!({
+                        "overlay": vm.overlay_state(),
+                        "capabilities": caps,
+                    }),
+                )
             }
             IpcRequestKind::ServiceShutdown => {
                 // Cancel any active tasks gracefully.
