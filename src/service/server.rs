@@ -21,6 +21,7 @@ use crate::{
             run_agent_loop, ToolExecutionOutput, ToolExecutor, ToolPolicyGate, UserClarifier,
         },
         state::{AgentReport, LoopBudget, TaskState},
+        surfaces::{fetch_readonly_url, move_workspace_file, run_sandboxed_shell},
         validator::{RiskLevel, ValidatedToolCall},
         verifier::RuntimeTaskVerifier,
     },
@@ -708,6 +709,50 @@ impl ToolExecutor for ServiceToolExecutor {
                     Ok(ToolExecutionOutput {
                         summary: format!("Created '{path}' ({} bytes).", content.len()),
                         verified: p.is_file(),
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::FsMove {
+                    source,
+                    destination,
+                    dry_run,
+                } => {
+                    let msg = move_workspace_file(source, destination, *dry_run)?;
+                    Ok(ToolExecutionOutput {
+                        summary: msg,
+                        verified: !*dry_run && std::path::Path::new(destination).is_file(),
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::ShellRun {
+                    program,
+                    args,
+                    timeout_secs,
+                } => {
+                    let out = run_sandboxed_shell(program, args, *timeout_secs).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: out,
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::NetFetch { url } => {
+                    let body = fetch_readonly_url(url).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: body,
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::McpCall { server, tool, args } => {
+                    let cfg = crate::mcp::get_server(server)?;
+                    let res = crate::mcp::call_tool(&cfg, tool, args.clone()).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "UNTRUSTED_MCP_OUTPUT ({server}/{tool}): {}",
+                            serde_json::to_string(&res)?
+                        ),
+                        verified: true,
                         egress_class: None,
                     })
                 }

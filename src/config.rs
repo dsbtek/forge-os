@@ -30,6 +30,8 @@ pub enum Command {
     Skills,
     /// List allow-listed desktop applications for the current platform
     Apps,
+    /// Print the cross-platform capability compatibility matrix (Linux, Windows, macOS)
+    Platform,
     /// Validate a local Version 1 skill manifest without installing or executing it
     ValidateSkill {
         /// Path to a JSON skill manifest

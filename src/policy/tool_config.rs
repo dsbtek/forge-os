@@ -50,13 +50,22 @@ pub enum ToolId {
     #[value(name = "workspace.write")]
     #[serde(rename = "workspace.write")]
     WorkspaceWrite,
+    #[value(name = "fs.move")]
+    #[serde(rename = "fs.move")]
+    FsMove,
+    #[value(name = "shell.run")]
+    #[serde(rename = "shell.run")]
+    ShellRun,
+    #[value(name = "net.fetch")]
+    #[serde(rename = "net.fetch")]
+    NetFetch,
     #[value(name = "mcp.call")]
     #[serde(rename = "mcp.call")]
     McpCall,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 12] = [
+    pub const ALL: [ToolId; 15] = [
         Self::AppLaunch,
         Self::UiObserve,
         Self::UiActivate,
@@ -68,6 +77,9 @@ impl ToolId {
         Self::WebSearch,
         Self::WorkspaceRead,
         Self::WorkspaceWrite,
+        Self::FsMove,
+        Self::ShellRun,
+        Self::NetFetch,
         Self::McpCall,
     ];
 
@@ -84,6 +96,9 @@ impl ToolId {
             Self::WebSearch => "web.search",
             Self::WorkspaceRead => "workspace.read",
             Self::WorkspaceWrite => "workspace.write",
+            Self::FsMove => "fs.move",
+            Self::ShellRun => "shell.run",
+            Self::NetFetch => "net.fetch",
             Self::McpCall => "mcp.call",
         }
     }
@@ -100,7 +115,10 @@ impl ToolId {
             | Self::DocumentEdit
             | Self::WebSearch
             | Self::WorkspaceRead
-            | Self::WorkspaceWrite => ToolApprovalMode::Disabled,
+            | Self::WorkspaceWrite
+            | Self::FsMove
+            | Self::ShellRun
+            | Self::NetFetch => ToolApprovalMode::Disabled,
         }
     }
 }

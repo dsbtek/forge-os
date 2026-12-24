@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    agent::surfaces::{validate_fetch_url, validate_shell_command},
     desktop::{validate_element_ref, validate_key_chord, LaunchTarget, ScrollDirection},
     model::protocol::{RawToolCall, ToolDefinition},
     policy::tool_config::ToolId,
@@ -15,6 +16,7 @@ const MAX_WORKSPACE_CONTENT_BYTES: usize = 64 * 1024;
 const MAX_UI_TEXT_BYTES: usize = 4096;
 const MAX_SELECT_OPTION_BYTES: usize = 256;
 const MAX_QUESTION_BYTES: usize = 512;
+const MAX_MCP_ARGS_BYTES: usize = 16 * 1024;
 const MAX_SUMMARY_BYTES: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -62,6 +64,22 @@ pub enum ValidatedToolCall {
     BrowserNavigate { url: String },
     WorkspaceRead { path: String },
     WorkspaceWrite { path: String, content: String },
+    FsMove {
+        source: String,
+        destination: String,
+        dry_run: bool,
+    },
+    ShellRun {
+        program: String,
+        args: Vec<String>,
+        timeout_secs: u64,
+    },
+    NetFetch { url: String },
+    McpCall {
+        server: String,
+        tool: String,
+        args: serde_json::Value,
+    },
     SkillReadReference { skill: String, reference: String },
     RecipeRun {
         skill: String,
@@ -92,6 +110,10 @@ impl ValidatedToolCall {
             Self::BrowserNavigate { .. } => "browser.navigate",
             Self::WorkspaceRead { .. } => "workspace.read",
             Self::WorkspaceWrite { .. } => "workspace.write",
+            Self::FsMove { .. } => "fs.move",
+            Self::ShellRun { .. } => "shell.run",
+            Self::NetFetch { .. } => "net.fetch",
+            Self::McpCall { .. } => "mcp.call",
             Self::SkillReadReference { .. } => "skill.read_reference",
             Self::RecipeRun { .. } => "recipe.run",
             Self::TaskAskUser { .. } => "task.ask_user",
@@ -112,6 +134,10 @@ impl ValidatedToolCall {
             Self::BrowserNavigate { .. } => Some(ToolId::BrowserNavigate),
             Self::WorkspaceRead { .. } => Some(ToolId::WorkspaceRead),
             Self::WorkspaceWrite { .. } => Some(ToolId::WorkspaceWrite),
+            Self::FsMove { .. } => Some(ToolId::FsMove),
+            Self::ShellRun { .. } => Some(ToolId::ShellRun),
+            Self::NetFetch { .. } => Some(ToolId::NetFetch),
+            Self::McpCall { .. } => Some(ToolId::McpCall),
             Self::SkillReadReference { .. }
             | Self::RecipeRun { .. }
             | Self::TaskAskUser { .. }
@@ -127,6 +153,7 @@ impl ValidatedToolCall {
             | Self::UiScroll { .. }
             | Self::UiFocus { .. }
             | Self::WorkspaceRead { .. }
+            | Self::NetFetch { .. }
             | Self::SkillReadReference { .. }
             | Self::TaskAskUser { .. }
             | Self::TaskComplete { .. } => RiskLevel::Low,
@@ -138,7 +165,9 @@ impl ValidatedToolCall {
             | Self::UiScreenshot { .. }
             | Self::BrowserNavigate { .. }
             | Self::WorkspaceWrite { .. }
+            | Self::McpCall { .. }
             | Self::RecipeRun { .. } => RiskLevel::Medium,
+            Self::FsMove { .. } | Self::ShellRun { .. } => RiskLevel::High,
         }
     }
 
@@ -185,6 +214,22 @@ impl ValidatedToolCall {
             Self::WorkspaceWrite { path, content } => {
                 format!("workspace.write({path}, bytes={})", content.len())
             }
+            Self::FsMove {
+                source,
+                destination,
+                dry_run,
+            } => format!("fs.move({source} -> {destination}, dry_run={dry_run})"),
+            Self::ShellRun { program, args, .. } => {
+                format!("shell.run({program}, argc={})", args.len())
+            }
+            Self::NetFetch { url } => {
+                let host = Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| "unknown".to_owned());
+                format!("net.fetch(host={host})")
+            }
+            Self::McpCall { server, tool, .. } => format!("mcp.call({server}/{tool})"),
             Self::SkillReadReference { skill, reference } => {
                 format!("skill.read_reference({skill}/{reference})")
             }
@@ -262,6 +307,48 @@ struct WorkspaceReadArgs {
 struct WorkspaceWriteArgs {
     path: String,
     content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FsMoveArgs {
+    source: String,
+    destination: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShellRunArgs {
+    program: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default = "default_shell_timeout")]
+    timeout_secs: u64,
+}
+
+fn default_shell_timeout() -> u64 {
+    15
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetFetchArgs {
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpCallArgs {
+    server: String,
+    tool: String,
+    #[serde(default = "default_empty_obj")]
+    args: serde_json::Value,
+}
+
+fn default_empty_obj() -> serde_json::Value {
+    json!({})
 }
 
 #[derive(Deserialize)]
@@ -486,6 +573,60 @@ pub fn catalog_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
+            "fs.move",
+            "Move a regular file inside the workspace without overwriting existing files (supports dry_run).",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["source", "destination"],
+                "properties": {
+                    "source": { "type": "string", "maxLength": MAX_PATH_BYTES },
+                    "destination": { "type": "string", "maxLength": MAX_PATH_BYTES },
+                    "dry_run": { "type": "boolean" }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            "shell.run",
+            "Run an allow-listed sandboxed command profile (ls, pwd, uname, wc, read-only git, cargo check/test).",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["program"],
+                "properties": {
+                    "program": { "type": "string", "maxLength": 32 },
+                    "args": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 16 },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 30 }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            "net.fetch",
+            "Read-only HTTPS GET fetch (no redirects, <= 32 KiB, treated as untrusted content).",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["url"],
+                "properties": {
+                    "url": { "type": "string", "maxLength": MAX_URL_BYTES }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            "mcp.call",
+            "Invoke a tool on a registered external MCP server under mcp.call policy.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["server", "tool"],
+                "properties": {
+                    "server": { "type": "string", "maxLength": 64 },
+                    "tool": { "type": "string", "maxLength": 128 },
+                    "args": { "type": "object" }
+                }
+            }),
+        ),
+        ToolDefinition::function(
             "skill.read_reference",
             "Read a reference note from a selected skill's references/ directory on demand.",
             json!({
@@ -659,6 +800,52 @@ pub fn validate_tool_call(raw: &RawToolCall) -> Result<ValidatedToolCall> {
             Ok(ValidatedToolCall::WorkspaceWrite {
                 path: args.path,
                 content: args.content,
+            })
+        }
+        "fs.move" => {
+            let args: FsMoveArgs = parse_args(name, &raw.function.arguments)?;
+            validate_relative_path(&args.source, false)?;
+            validate_relative_path(&args.destination, false)?;
+            Ok(ValidatedToolCall::FsMove {
+                source: args.source,
+                destination: args.destination,
+                dry_run: args.dry_run,
+            })
+        }
+        "shell.run" => {
+            let args: ShellRunArgs = parse_args(name, &raw.function.arguments)?;
+            validate_shell_command(&args.program, &args.args)?;
+            Ok(ValidatedToolCall::ShellRun {
+                program: args.program,
+                args: args.args,
+                timeout_secs: args.timeout_secs.clamp(1, 30),
+            })
+        }
+        "net.fetch" => {
+            let args: NetFetchArgs = parse_args(name, &raw.function.arguments)?;
+            let parsed = validate_fetch_url(&args.url)?;
+            Ok(ValidatedToolCall::NetFetch {
+                url: parsed.to_string(),
+            })
+        }
+        "mcp.call" => {
+            let args: McpCallArgs = parse_args(name, &raw.function.arguments)?;
+            if args.server.trim().is_empty() || args.server.len() > 64 {
+                bail!("mcp.call server name must be between 1 and 64 bytes");
+            }
+            if args.tool.trim().is_empty() || args.tool.len() > 128 {
+                bail!("mcp.call tool name must be between 1 and 128 bytes");
+            }
+            if !args.args.is_object() {
+                bail!("mcp.call args must be a JSON object");
+            }
+            if serde_json::to_vec(&args.args)?.len() > MAX_MCP_ARGS_BYTES {
+                bail!("mcp.call args exceed {MAX_MCP_ARGS_BYTES}-byte limit");
+            }
+            Ok(ValidatedToolCall::McpCall {
+                server: args.server,
+                tool: args.tool,
+                args: args.args,
             })
         }
         "skill.read_reference" => {

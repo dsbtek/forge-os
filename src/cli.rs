@@ -19,6 +19,10 @@ use crate::{
             run_agent_loop, ToolExecutionOutput, ToolExecutor, ToolPolicyGate, UserClarifier,
         },
         state::LoopBudget,
+        surfaces::{
+            fetch_readonly_url, move_workspace_file, platform_compatibility_matrix,
+            run_sandboxed_shell,
+        },
         validator::{RiskLevel, ValidatedToolCall},
         verifier::RuntimeTaskVerifier,
     },
@@ -76,6 +80,12 @@ pub async fn run() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&desktop::discover_applications())?
+            );
+        }
+        Command::Platform => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&platform_compatibility_matrix())?
             );
         }
         Command::ValidateSkill { path } => {
@@ -1211,6 +1221,50 @@ impl ToolExecutor for CliToolExecutor {
                     Ok(ToolExecutionOutput {
                         summary: format!("Created '{path}' ({} bytes).", content.len()),
                         verified: p.is_file(),
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::FsMove {
+                    source,
+                    destination,
+                    dry_run,
+                } => {
+                    let msg = move_workspace_file(source, destination, *dry_run)?;
+                    Ok(ToolExecutionOutput {
+                        summary: msg,
+                        verified: !*dry_run && Path::new(destination).is_file(),
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::ShellRun {
+                    program,
+                    args,
+                    timeout_secs,
+                } => {
+                    let out = run_sandboxed_shell(program, args, *timeout_secs).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: out,
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::NetFetch { url } => {
+                    let body = fetch_readonly_url(url).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: body,
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::McpCall { server, tool, args } => {
+                    let cfg = mcp::get_server(server)?;
+                    let res = mcp::call_tool(&cfg, tool, args.clone()).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "UNTRUSTED_MCP_OUTPUT ({server}/{tool}): {}",
+                            serde_json::to_string(&res)?
+                        ),
+                        verified: true,
                         egress_class: None,
                     })
                 }
