@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ForgeOS — Control Center</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">F</div>
+        <div>
+          <div class="brand-name">ForgeOS</div>
+          <div class="brand-sub">Local AI. Practical Autonomy.</div>
+        </div>
+      </div>
+
+      <nav class="nav" role="tablist" aria-orientation="vertical">
+        <button class="nav-btn active" role="tab" aria-selected="true" data-tab="home">Home</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-tab="tasks">Tasks <span id="nav-task-badge" class="pill">0</span></button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-tab="skills">Skills</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-tab="memory">Memory</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-tab="learning">Learning</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-tab="system">System</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-tab="settings">Settings</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="card-mini">
+          <div class="label-row">
+            <span>Cloud Learning</span>
+            <span id="cloud-status-pill" class="badge badge-muted">Off</span>
+          </div>
+          <p class="muted small">Local-only by default. Opt-in required.</p>
+        </div>
+        <div id="service-pill" class="service-pill" role="status" aria-live="polite">
+          Connecting to service...
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div class="topbar-meta">
+          <span class="badge badge-info" id="model-badge">Model: —</span>
+          <span class="badge badge-muted" id="overlay-badge">Voice: Idle</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="refresh-btn" class="btn btn-secondary" type="button">Refresh</button>
+        </div>
+      </header>
+
+      <!-- HOME -->
+      <section id="tab-home" class="tab-panel active" role="tabpanel">
+        <div class="home-grid">
+          <div class="home-primary">
+            <div class="card hero-card">
+              <h1>ForgeOS</h1>
+              <p class="hero-sub">Your intelligent desktop agent — <strong>Plan · Act · Verify · Learn</strong></p>
+
+              <form id="task-form" class="task-form">
+                <label for="task-input" class="sr-only">Task description</label>
+                <input id="task-input" type="text" placeholder="What would you like me to do?" autocomplete="off" required />
+                <button type="submit" class="btn btn-primary">Run Task</button>
+                <button type="button" id="voice-toggle-btn" class="btn btn-secondary" aria-pressed="false">Voice</button>
+              </form>
+              <div id="submit-feedback" class="small muted" role="status" aria-live="polite"></div>
+            </div>
+
+            <div class="card">
+              <h2>Recent Activity</h2>
+              <div id="recent-tasks" class="list-stack">
+                <p class="muted">No tasks recorded in this service session.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="home-side">
+            <div class="card">
+              <h2>Agent Status</h2>
+              <ol class="status-steps" id="agent-status-steps">
+                <li data-step="planning">Planning task</li>
+                <li data-step="selecting_skills">Selecting skills</li>
+                <li data-step="executing">Executing actions</li>
+                <li data-step="verifying">Verifying results</li>
+              </ol>
+              <p id="agent-status-note" class="small muted">Idle — no active task.</p>
+            </div>
+
+            <div class="card">
+              <h2>Memory Stats</h2>
+              <div class="stats-row" id="memory-stats-grid">
+                <div><span class="stat-val" id="stat-semantic">—</span><span class="stat-lbl">Semantic</span></div>
+                <div><span class="stat-val" id="stat-episodic">—</span><span class="stat-lbl">Episodic</span></div>
+                <div><span class="stat-val" id="stat-learning">—</span><span class="stat-lbl">Evidence</span></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2>Service Health</h2>
+              <div id="health-summary" class="small muted">Waiting for service...</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TASKS -->
+      <section id="tab-tasks" class="tab-panel" role="tabpanel" hidden>
+        <div class="card">
+          <h2>Active & Historical Tasks</h2>
+          <div id="tasks-full-list" class="list-stack"></div>
+        </div>
+      </section>
+
+      <!-- SKILLS -->
+      <section id="tab-skills" class="tab-panel" role="tabpanel" hidden>
+        <div class="card">
+          <h2>Discovered Skills (v2)</h2>
+          <div id="skills-list" class="list-stack"></div>
+        </div>
+      </section>
+
+      <!-- MEMORY -->
+      <section id="tab-memory" class="tab-panel" role="tabpanel" hidden>
+        <div class="card">
+          <h2>Local Memory Search</h2>
+          <form id="memory-search-form" class="task-form">
+            <label for="memory-query" class="sr-only">Search local memory</label>
+            <input id="memory-query" type="text" placeholder="Search episodic, semantic, or learning records..." />
+            <button type="submit" class="btn btn-primary">Search</button>
+          </form>
+          <div id="memory-results" class="list-stack"></div>
+        </div>
+      </section>
+
+      <!-- LEARNING -->
+      <section id="tab-learning" class="tab-panel" role="tabpanel" hidden>
+        <div class="card">
+          <h2>Learning & Contribution</h2>
+          <p class="muted">Private local memory, eligible contribution evidence, and shared skill releases are strictly separated.</p>
+          <div id="learning-details" class="list-stack"></div>
+        </div>
+      </section>
+
+      <!-- SYSTEM -->
+      <section id="tab-system" class="tab-panel" role="tabpanel" hidden>
+        <div class="card">
+          <h2>System, Voice & Platform Capabilities</h2>
+          <pre id="system-json" class="code-box">Loading...</pre>
+        </div>
+      </section>
+
+      <!-- SETTINGS -->
+      <section id="tab-settings" class="tab-panel" role="tabpanel" hidden>
+        <div class="card">
+          <h2>Tool Policies (tool-policy.json)</h2>
+          <p class="small muted">Policies are enforced in Rust runtime code. Modify via <code>forgeos policy set &lt;tool&gt; &lt;mode&gt;</code>.</p>
+          <div id="policies-list" class="list-stack"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

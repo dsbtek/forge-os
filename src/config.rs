@@ -146,6 +146,12 @@ pub enum Command {
     },
     /// Run the repeatable Phase 6 safety and reliability evaluation suite
     Eval,
+    /// Serve the Phase 9 Control Center UI (loopback-only bridge to the background service)
+    Ui {
+        /// Loopback port on 127.0.0.1
+        #[arg(long, default_value_t = 4789)]
+        port: u16,
+    },
     /// Manage or talk to the Phase 5 background service over authenticated local IPC
     Service {
         #[command(subcommand)]

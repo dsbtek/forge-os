@@ -49,6 +49,7 @@ use crate::{
         client::IpcClient,
         protocol::{default_socket_path, default_token_path, IpcRequestKind},
         server::{serve_uds, ServiceConfig},
+        ui_bridge::serve_ui_bridge,
     },
     skills::{
         self, catalog,
@@ -699,6 +700,9 @@ pub async fn run() -> Result<()> {
             if !report.all_passed() {
                 anyhow::bail!("Evaluation suite reported failures or safety regressions");
             }
+        }
+        Command::Ui { port } => {
+            serve_ui_bridge(port, std::path::PathBuf::from("apps/forge-ui/dist")).await?;
         }
         Command::Service { action } => match action {
             ServiceCommand::Serve => {

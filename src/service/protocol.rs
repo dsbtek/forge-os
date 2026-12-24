@@ -37,6 +37,8 @@ pub enum IpcRequestKind {
     VoiceSessionStop,
     #[serde(rename = "voice.status")]
     VoiceStatus,
+    #[serde(rename = "dashboard.snapshot")]
+    DashboardSnapshot,
     #[serde(rename = "service.shutdown")]
     ServiceShutdown,
 }

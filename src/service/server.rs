@@ -355,6 +355,75 @@ impl ServiceState {
                     }),
                 )
             }
+            IpcRequestKind::DashboardSnapshot => {
+                let tasks = self.tasks.lock().unwrap();
+                let task_list: Vec<&ServiceTaskRecord> =
+                    tasks.values().map(|m| &m.record).collect();
+                let active_tasks = task_list
+                    .iter()
+                    .filter(|t| {
+                        !matches!(
+                            t.state,
+                            TaskState::Verified
+                                | TaskState::Partial
+                                | TaskState::Failed
+                                | TaskState::Cancelled
+                        )
+                    })
+                    .count();
+                let mem_stats = crate::memory::stats().ok();
+                let policy_rows: Vec<_> = tool_config::status()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(id, mode)| json!({ "tool": id.as_str(), "mode": mode.as_str() }))
+                    .collect();
+                let policy = tool_config::status().unwrap_or_default();
+                let skills: Vec<_> = discover_skill_packages()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|pkg| {
+                        let check = check_skill_capabilities(&pkg.metadata, &policy);
+                        json!({
+                            "name": pkg.metadata.name,
+                            "version": pkg.metadata.version,
+                            "risk_level": pkg.metadata.risk_level,
+                            "description": pkg.metadata.description,
+                            "capabilities": pkg.metadata.capabilities,
+                            "policy_status": check,
+                        })
+                    })
+                    .collect();
+                let vm = self.voice_session.lock().unwrap();
+                let voice_cfg = voice::status().ok();
+                IpcResponse::ok(
+                    req.request_id,
+                    json!({
+                        "service": {
+                            "status": "ok",
+                            "pid": std::process::id(),
+                            "uptime_seconds": self.started.elapsed().as_secs(),
+                            "active_tasks": active_tasks,
+                            "total_tasks": task_list.len(),
+                            "model": self.model,
+                        },
+                        "tasks": task_list,
+                        "skills": skills,
+                        "memory_stats": mem_stats,
+                        "policies": policy_rows,
+                        "voice": {
+                            "config": voice_cfg,
+                            "overlay": vm.overlay_state(),
+                            "capabilities": voice::pipeline::detect_voice_capabilities(),
+                        },
+                        "platform": crate::agent::surfaces::platform_compatibility_matrix(),
+                        "cloud_learning": {
+                            "enabled": false,
+                            "pending_uploads": 0,
+                            "status": "disabled_by_default"
+                        }
+                    }),
+                )
+            }
             IpcRequestKind::ServiceShutdown => {
                 // Cancel any active tasks gracefully.
                 let tasks = self.tasks.lock().unwrap();
