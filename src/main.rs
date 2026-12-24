@@ -3,6 +3,7 @@ mod cli;
 mod config;
 mod desktop;
 mod history;
+mod learning;
 mod mcp;
 mod memory;
 mod model;

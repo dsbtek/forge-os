@@ -27,13 +27,14 @@ use crate::{
         verifier::RuntimeTaskVerifier,
     },
     config::{
-        Cli, Command, DraftsCommand, HistoryCommand, McpCommand, MemoryCommand, PolicyCommand,
-        ServiceCommand, Settings, SkillsV2Command, VoiceCommand,
+        Cli, Command, DraftsCommand, HistoryCommand, LearningCommand, McpCommand, MemoryCommand,
+        PolicyCommand, ServiceCommand, Settings, SkillsV2Command, VoiceCommand,
     },
     desktop::{
         self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent, SnapshotRegistry,
     },
     history::{self, SkillRunOutcome},
+    learning,
     mcp,
     memory::{self, MemoryKind},
     model::{
@@ -654,6 +655,93 @@ pub async fn run() -> Result<()> {
                 })?
             );
         }
+        Command::Learning { action } => match action {
+            LearningCommand::Status => {
+                let cfg = learning::status()?;
+                let queued = learning::preview_queue()?.len();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "enabled": cfg.enabled,
+                        "endpoint": cfg.endpoint,
+                        "pending_uploads": queued,
+                    }))?
+                );
+            }
+            LearningCommand::Enable => {
+                let cfg = learning::set_enabled(true)?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            }
+            LearningCommand::Disable => {
+                let cfg = learning::set_enabled(false)?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            }
+            LearningCommand::PreviewQueue => {
+                let records = learning::preview_queue()?;
+                println!("{}", serde_json::to_string_pretty(&records)?);
+            }
+            LearningCommand::ClearQueue => {
+                let cleared = learning::clear_queue()?;
+                println!("Cleared {cleared} pending contribution record(s).");
+            }
+            LearningCommand::VerifyRelease {
+                path,
+                publisher_key,
+            } => {
+                let release = learning::signed_skill::load_release_file(&path)?;
+                let mut trusted = std::collections::BTreeMap::new();
+                trusted.insert(release.publisher_id.clone(), publisher_key);
+                let policy = tool_config::status()?;
+                learning::signed_skill::verify_release(
+                    &release,
+                    &trusted,
+                    &[],
+                    std::env::consts::OS,
+                    &policy,
+                )?;
+                println!(
+                    "Verified signed release {}@{} (channel: {:?}, sha256: {}).",
+                    release.skill_name,
+                    release.version,
+                    release.channel,
+                    release.content_sha256
+                );
+            }
+            LearningCommand::InstallRelease {
+                path,
+                publisher_key,
+            } => {
+                let release = learning::signed_skill::load_release_file(&path)?;
+                let mut trusted = std::collections::BTreeMap::new();
+                trusted.insert(release.publisher_id.clone(), publisher_key);
+                let policy = tool_config::status()?;
+                learning::signed_skill::verify_release(
+                    &release,
+                    &trusted,
+                    &[],
+                    std::env::consts::OS,
+                    &policy,
+                )?;
+                let installed = learning::signed_skill::install_verified_release_at(
+                    &default_user_skills_dir()?,
+                    &release,
+                )?;
+                println!(
+                    "Installed verified release {}@{} (prior version archived for offline rollback).",
+                    installed.metadata.name, installed.metadata.version
+                );
+            }
+            LearningCommand::RollbackV2 { name } => {
+                let restored = learning::signed_skill::rollback_v2_skill_at(
+                    &default_user_skills_dir()?,
+                    &name,
+                )?;
+                println!(
+                    "Rolled back skill {} to version {} (offline).",
+                    restored.metadata.name, restored.metadata.version
+                );
+            }
+        },
         Command::Memory { action } => match action {
             MemoryCommand::List { kind } => {
                 let records = memory::list_records(kind)?;
@@ -1019,6 +1107,28 @@ pub async fn run() -> Result<()> {
                 Some(30),
                 Some(report.task_id.clone()),
             );
+            // Enqueue minimized experience record ONLY if user explicitly enabled cloud learning.
+            let _ = learning::enqueue_record(learning::ExperienceRecord {
+                schema_version: 1,
+                event_id: report.task_id.clone(),
+                skill_id: report
+                    .selected_skills
+                    .first()
+                    .and_then(|s| s.split('@').next())
+                    .unwrap_or("general")
+                    .to_owned(),
+                skill_version: "1.0.0".to_owned(),
+                os_family: std::env::consts::OS.to_owned(),
+                application_family: "desktop".to_owned(),
+                outcome: report.final_state.as_str().to_owned(),
+                verification_method: if report.verification_evidence.is_empty() {
+                    "none".to_owned()
+                } else {
+                    "runtime_verifier".to_owned()
+                },
+                duration_ms: report.elapsed_ms,
+                replan_count: report.replan_count,
+            });
             if let Some(draft_name) = save_draft {
                 match draft_skill_from_report(
                     &report,

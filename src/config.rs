@@ -146,6 +146,11 @@ pub enum Command {
     },
     /// Run the repeatable Phase 6 safety and reliability evaluation suite
     Eval,
+    /// Manage optional cloud learning, local contribution queue, and signed skill releases (Phase 10)
+    Learning {
+        #[command(subcommand)]
+        action: LearningCommand,
+    },
     /// Serve the Phase 9 Control Center UI (loopback-only bridge to the background service)
     Ui {
         /// Loopback port on 127.0.0.1
@@ -176,6 +181,41 @@ pub enum Command {
         /// Optional skill name to save a reviewable SKILL.md draft if the run ends Verified
         #[arg(long)]
         save_draft: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum LearningCommand {
+    /// Show cloud contribution status (disabled by default) and pending queue count
+    Status,
+    /// Explicitly opt in to queueing minimized local experience records
+    Enable,
+    /// Disable cloud contribution
+    Disable,
+    /// Preview all pending contribution records in the local queue
+    PreviewQueue,
+    /// Clear all pending contribution records from the local queue
+    ClearQueue,
+    /// Verify a signed skill release JSON file against SHA-256, publisher key, and local policy
+    VerifyRelease {
+        /// Path to a SignedSkillRelease JSON file
+        path: PathBuf,
+        /// Trusted publisher verification secret (or set FORGEOS_PUBLISHER_KEY)
+        #[arg(long, env = "FORGEOS_PUBLISHER_KEY")]
+        publisher_key: String,
+    },
+    /// Verify and install a signed skill release into local skills-v2/ (archiving prior version)
+    InstallRelease {
+        /// Path to a SignedSkillRelease JSON file
+        path: PathBuf,
+        /// Trusted publisher verification secret (or set FORGEOS_PUBLISHER_KEY)
+        #[arg(long, env = "FORGEOS_PUBLISHER_KEY")]
+        publisher_key: String,
+    },
+    /// Offline rollback of a user-installed v2 skill to its last archived version
+    RollbackV2 {
+        /// Skill name inside local skills-v2/
+        name: String,
     },
 }
 

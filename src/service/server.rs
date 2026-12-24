@@ -417,9 +417,13 @@ impl ServiceState {
                         },
                         "platform": crate::agent::surfaces::platform_compatibility_matrix(),
                         "cloud_learning": {
-                            "enabled": false,
-                            "pending_uploads": 0,
-                            "status": "disabled_by_default"
+                            "enabled": crate::learning::status().map(|c| c.enabled).unwrap_or(false),
+                            "pending_uploads": crate::learning::preview_queue().map(|q| q.len()).unwrap_or(0),
+                            "status": if crate::learning::status().map(|c| c.enabled).unwrap_or(false) {
+                                "enabled_opt_in"
+                            } else {
+                                "disabled_by_default"
+                            }
                         }
                     }),
                 )
@@ -910,7 +914,6 @@ pub async fn serve_uds(config: ServiceConfig, shutdown: Arc<AtomicBool>) -> Resu
         })?;
     }
 
-    let auth_token = write_fresh_auth_token(&config.token_path)?;
     let listener = UnixListener::bind(&config.socket_path).with_context(|| {
         format!(
             "Could not bind Unix domain socket at {}",
@@ -920,6 +923,7 @@ pub async fn serve_uds(config: ServiceConfig, shutdown: Arc<AtomicBool>) -> Resu
     fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o600))
         .context("Could not set 0600 permissions on IPC socket")?;
     listener.set_nonblocking(true)?;
+    let auth_token = write_fresh_auth_token(&config.token_path)?;
 
     let state = Arc::new(ServiceState::new(
         auth_token,
