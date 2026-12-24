@@ -22,8 +22,8 @@ use crate::{
         verifier::RuntimeTaskVerifier,
     },
     config::{
-        Cli, Command, DraftsCommand, HistoryCommand, McpCommand, PolicyCommand, Settings,
-        SkillsV2Command, VoiceCommand,
+        Cli, Command, DraftsCommand, HistoryCommand, McpCommand, PolicyCommand, ServiceCommand,
+        Settings, SkillsV2Command, VoiceCommand,
     },
     desktop::{
         self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent, SnapshotRegistry,
@@ -38,6 +38,11 @@ use crate::{
         missing_required_input,
         tool_config::{self, ToolApprovalMode, ToolId},
         validate_plan_for_task,
+    },
+    service::{
+        client::IpcClient,
+        protocol::{default_socket_path, default_token_path, IpcRequestKind},
+        server::{serve_uds, ServiceConfig},
     },
     skills::{
         self, catalog,
@@ -594,6 +599,89 @@ pub async fn run() -> Result<()> {
                 })?
             );
         }
+        Command::Service { action } => match action {
+            ServiceCommand::Serve => {
+                let config = ServiceConfig {
+                    socket_path: default_socket_path()?,
+                    token_path: default_token_path()?,
+                    llama_url: cli.llama_url,
+                    model: cli.model,
+                };
+                serve_uds(config, Arc::new(AtomicBool::new(false))).await?;
+            }
+            ServiceCommand::Health => {
+                let client = IpcClient::connect_default()?;
+                let resp = client.send(IpcRequestKind::Health, serde_json::json!({}))?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                if !resp.ok {
+                    anyhow::bail!(resp.error.unwrap_or_else(|| "IPC health failed".into()));
+                }
+            }
+            ServiceCommand::Submit {
+                task,
+                max_steps,
+                max_seconds,
+                max_tokens,
+                cloud_opt_in,
+            } => {
+                let client = IpcClient::connect_default()?;
+                let resp = client.send(
+                    IpcRequestKind::TaskSubmit,
+                    serde_json::json!({
+                        "task": task,
+                        "max_steps": max_steps,
+                        "max_seconds": max_seconds,
+                        "max_tokens": max_tokens,
+                        "cloud_opt_in": cloud_opt_in,
+                    }),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                if !resp.ok {
+                    anyhow::bail!(resp.error.unwrap_or_else(|| "Task submit failed".into()));
+                }
+            }
+            ServiceCommand::Status { task_id } => {
+                let client = IpcClient::connect_default()?;
+                let resp = client.send(
+                    IpcRequestKind::TaskStatus,
+                    serde_json::json!({ "task_id": task_id }),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                if !resp.ok {
+                    anyhow::bail!(resp.error.unwrap_or_else(|| "Task status failed".into()));
+                }
+            }
+            ServiceCommand::Approve { task_id, decision } => {
+                let client = IpcClient::connect_default()?;
+                let resp = client.send(
+                    IpcRequestKind::TaskApprove,
+                    serde_json::json!({ "task_id": task_id, "decision": decision }),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                if !resp.ok {
+                    anyhow::bail!(resp.error.unwrap_or_else(|| "Task approve failed".into()));
+                }
+            }
+            ServiceCommand::Cancel { task_id } => {
+                let client = IpcClient::connect_default()?;
+                let resp = client.send(
+                    IpcRequestKind::TaskCancel,
+                    serde_json::json!({ "task_id": task_id }),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                if !resp.ok {
+                    anyhow::bail!(resp.error.unwrap_or_else(|| "Task cancel failed".into()));
+                }
+            }
+            ServiceCommand::Stop => {
+                let client = IpcClient::connect_default()?;
+                let resp = client.send(IpcRequestKind::ServiceShutdown, serde_json::json!({}))?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                if !resp.ok {
+                    anyhow::bail!(resp.error.unwrap_or_else(|| "Service stop failed".into()));
+                }
+            }
+        },
         Command::SkillsV2 { action } => match action {
             SkillsV2Command::List => {
                 let policy = tool_config::status()?;

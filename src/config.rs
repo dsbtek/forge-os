@@ -137,6 +137,11 @@ pub enum Command {
         #[command(subcommand)]
         action: SkillsV2Command,
     },
+    /// Manage or talk to the Phase 5 background service over authenticated local IPC
+    Service {
+        #[command(subcommand)]
+        action: ServiceCommand,
+    },
     /// Run the Phase 1 bounded, policy-gated tool-calling agent loop
     Agent {
         /// Natural-language task for the agent
@@ -154,6 +159,46 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         cloud_opt_in: bool,
     },
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum ServiceCommand {
+    /// Run the user-session background service on a private Unix domain socket
+    Serve,
+    /// Check background service health over local IPC
+    Health,
+    /// Submit a task to the running background service (survives CLI disconnect)
+    Submit {
+        /// Natural-language task description
+        task: String,
+        #[arg(long)]
+        max_steps: Option<usize>,
+        #[arg(long)]
+        max_seconds: Option<u64>,
+        #[arg(long)]
+        max_tokens: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        cloud_opt_in: bool,
+    },
+    /// Inspect one background task by ID, or list all service tasks
+    Status {
+        /// Optional task ID returned by `service submit`
+        task_id: Option<String>,
+    },
+    /// Approve, deny, or cancel a pending action on a background task
+    Approve {
+        /// Task ID awaiting approval
+        task_id: String,
+        #[arg(value_enum)]
+        decision: crate::service::protocol::ApprovalAction,
+    },
+    /// Cancel a running background task over local IPC
+    Cancel {
+        /// Task ID to cancel
+        task_id: String,
+    },
+    /// Request graceful shutdown of the background service
+    Stop,
 }
 
 #[derive(clap::Subcommand, Debug)]

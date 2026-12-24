@@ -1,0 +1,828 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::{
+    agent::{
+        audit::{append_audit_entries, AuditDecision},
+        loop_engine::{
+            run_agent_loop, ToolExecutionOutput, ToolExecutor, ToolPolicyGate, UserClarifier,
+        },
+        state::{AgentReport, LoopBudget, TaskState},
+        validator::{RiskLevel, ValidatedToolCall},
+        verifier::RuntimeTaskVerifier,
+    },
+    config::Settings,
+    desktop::{self, DesktopAdapter, PlatformDesktopAdapter, SnapshotRegistry},
+    model::{
+        provider::BoxFuture, EgressClass, EgressPolicy, ModelClient, OpenAiCompatibleProvider,
+    },
+    policy::tool_config::{self, ToolApprovalMode, ToolId},
+    skills::v2::{
+        check_skill_capabilities, discover_skill_packages, load_skill_body, read_skill_reference,
+        retrieve_skills_v2, SkillV2Package,
+    },
+    storage::ensure_private_directory,
+};
+
+use super::protocol::{
+    constant_time_eq, parse_request_line, write_fresh_auth_token, ApprovalAction, IpcRequest,
+    IpcRequestKind, IpcResponse, TaskApprovePayload, TaskCancelPayload, TaskStatusPayload,
+    TaskSubmitPayload, IPC_PROTOCOL_VERSION, MAX_IPC_MESSAGE_BYTES,
+};
+
+const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PendingApproval {
+    pub primitive: String,
+    pub risk_level: RiskLevel,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ServiceTaskRecord {
+    pub task_id: String,
+    pub state: TaskState,
+    pub created_unix_seconds: u64,
+    pub pending_approval: Option<PendingApproval>,
+    pub report: Option<AgentReport>,
+}
+
+struct ManagedTask {
+    record: ServiceTaskRecord,
+    cancelled: Arc<AtomicBool>,
+    approval_response: Arc<Mutex<Option<ApprovalAction>>>,
+}
+
+pub struct ServiceConfig {
+    pub socket_path: PathBuf,
+    pub token_path: PathBuf,
+    pub llama_url: String,
+    pub model: String,
+}
+
+pub struct ServiceState {
+    started: Instant,
+    auth_token: String,
+    llama_url: String,
+    model: String,
+    next_task_id: AtomicU64,
+    tasks: Mutex<BTreeMap<String, ManagedTask>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl ServiceState {
+    pub fn new(
+        auth_token: String,
+        llama_url: String,
+        model: String,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            started: Instant::now(),
+            auth_token,
+            llama_url,
+            model,
+            next_task_id: AtomicU64::new(1),
+            tasks: Mutex::new(BTreeMap::new()),
+            shutdown,
+        }
+    }
+
+    pub fn handle_request(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
+        if !constant_time_eq(req.auth_token.as_bytes(), self.auth_token.as_bytes()) {
+            return IpcResponse::err(req.request_id, "Unauthorized IPC request");
+        }
+
+        match req.kind {
+            IpcRequestKind::Health => {
+                let tasks = self.tasks.lock().unwrap();
+                let active_count = tasks
+                    .values()
+                    .filter(|t| {
+                        !matches!(
+                            t.record.state,
+                            TaskState::Verified
+                                | TaskState::Partial
+                                | TaskState::Failed
+                                | TaskState::Cancelled
+                        )
+                    })
+                    .count();
+                IpcResponse::ok(
+                    req.request_id,
+                    json!({
+                        "status": "ok",
+                        "protocol_version": IPC_PROTOCOL_VERSION,
+                        "pid": std::process::id(),
+                        "uptime_seconds": self.started.elapsed().as_secs(),
+                        "active_tasks": active_count,
+                        "total_tasks": tasks.len(),
+                    }),
+                )
+            }
+            IpcRequestKind::TaskSubmit => {
+                let payload: TaskSubmitPayload = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return IpcResponse::err(
+                            req.request_id,
+                            format!("Invalid task.submit payload: {err}"),
+                        );
+                    }
+                };
+                if let Err(err) = payload.validate() {
+                    return IpcResponse::err(req.request_id, err.to_string());
+                }
+                let seq = self.next_task_id.fetch_add(1, Ordering::Relaxed);
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let task_id = format!("svc-{now}-{seq}");
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let approval_response = Arc::new(Mutex::new(None));
+
+                let record = ServiceTaskRecord {
+                    task_id: task_id.clone(),
+                    state: TaskState::Planning,
+                    created_unix_seconds: now,
+                    pending_approval: None,
+                    report: None,
+                };
+                {
+                    let mut tasks = self.tasks.lock().unwrap();
+                    tasks.insert(
+                        task_id.clone(),
+                        ManagedTask {
+                            record,
+                            cancelled: Arc::clone(&cancelled),
+                            approval_response: Arc::clone(&approval_response),
+                        },
+                    );
+                }
+
+                // Spawn background execution owned by the service (survives client disconnect).
+                let state_ref = Arc::clone(self);
+                let tid = task_id.clone();
+                tokio::spawn(async move {
+                    run_service_task(state_ref, tid, payload, cancelled, approval_response).await;
+                });
+
+                IpcResponse::ok(
+                    req.request_id,
+                    json!({
+                        "task_id": task_id,
+                        "state": TaskState::Planning,
+                    }),
+                )
+            }
+            IpcRequestKind::TaskStatus => {
+                let payload: TaskStatusPayload = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return IpcResponse::err(
+                            req.request_id,
+                            format!("Invalid task.status payload: {err}"),
+                        );
+                    }
+                };
+                let tasks = self.tasks.lock().unwrap();
+                match payload.task_id {
+                    Some(tid) => match tasks.get(&tid) {
+                        Some(managed) => match serde_json::to_value(&managed.record) {
+                            Ok(val) => IpcResponse::ok(req.request_id, val),
+                            Err(err) => IpcResponse::err(req.request_id, err.to_string()),
+                        },
+                        None => IpcResponse::err(req.request_id, format!("Unknown task_id '{tid}'")),
+                    },
+                    None => {
+                        let list: Vec<&ServiceTaskRecord> =
+                            tasks.values().map(|m| &m.record).collect();
+                        match serde_json::to_value(&list) {
+                            Ok(val) => IpcResponse::ok(req.request_id, json!({ "tasks": val })),
+                            Err(err) => IpcResponse::err(req.request_id, err.to_string()),
+                        }
+                    }
+                }
+            }
+            IpcRequestKind::TaskCancel => {
+                let payload: TaskCancelPayload = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return IpcResponse::err(
+                            req.request_id,
+                            format!("Invalid task.cancel payload: {err}"),
+                        );
+                    }
+                };
+                let mut tasks = self.tasks.lock().unwrap();
+                match tasks.get_mut(&payload.task_id) {
+                    Some(managed) => {
+                        managed.cancelled.store(true, Ordering::Relaxed);
+                        *managed.approval_response.lock().unwrap() = Some(ApprovalAction::Cancel);
+                        managed.record.pending_approval = None;
+                        IpcResponse::ok(
+                            req.request_id,
+                            json!({
+                                "task_id": payload.task_id,
+                                "cancellation_requested": true,
+                            }),
+                        )
+                    }
+                    None => IpcResponse::err(
+                        req.request_id,
+                        format!("Unknown task_id '{}'", payload.task_id),
+                    ),
+                }
+            }
+            IpcRequestKind::TaskApprove => {
+                let payload: TaskApprovePayload = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return IpcResponse::err(
+                            req.request_id,
+                            format!("Invalid task.approve payload: {err}"),
+                        );
+                    }
+                };
+                let mut tasks = self.tasks.lock().unwrap();
+                match tasks.get_mut(&payload.task_id) {
+                    Some(managed) => {
+                        if managed.record.pending_approval.is_none() {
+                            return IpcResponse::err(
+                                req.request_id,
+                                format!("Task '{}' is not awaiting approval", payload.task_id),
+                            );
+                        }
+                        *managed.approval_response.lock().unwrap() = Some(payload.decision);
+                        managed.record.pending_approval = None;
+                        IpcResponse::ok(
+                            req.request_id,
+                            json!({
+                                "task_id": payload.task_id,
+                                "decision": payload.decision,
+                            }),
+                        )
+                    }
+                    None => IpcResponse::err(
+                        req.request_id,
+                        format!("Unknown task_id '{}'", payload.task_id),
+                    ),
+                }
+            }
+            IpcRequestKind::SkillList => {
+                let policy = match tool_config::status() {
+                    Ok(p) => p,
+                    Err(err) => return IpcResponse::err(req.request_id, err.to_string()),
+                };
+                let packages = discover_skill_packages().unwrap_or_default();
+                let rows: Vec<_> = packages
+                    .iter()
+                    .map(|pkg| {
+                        let check = check_skill_capabilities(&pkg.metadata, &policy);
+                        json!({
+                            "name": pkg.metadata.name,
+                            "version": pkg.metadata.version,
+                            "risk_level": pkg.metadata.risk_level,
+                            "description": pkg.metadata.description,
+                            "policy_status": check,
+                        })
+                    })
+                    .collect();
+                IpcResponse::ok(req.request_id, json!({ "skills": rows }))
+            }
+            IpcRequestKind::ServiceShutdown => {
+                // Cancel any active tasks gracefully.
+                let tasks = self.tasks.lock().unwrap();
+                for managed in tasks.values() {
+                    managed.cancelled.store(true, Ordering::Relaxed);
+                }
+                self.shutdown.store(true, Ordering::Relaxed);
+                IpcResponse::ok(req.request_id, json!({ "shutting_down": true }))
+            }
+        }
+    }
+}
+
+async fn run_service_task(
+    state: Arc<ServiceState>,
+    task_id: String,
+    payload: TaskSubmitPayload,
+    cancelled: Arc<AtomicBool>,
+    approval_response: Arc<Mutex<Option<ApprovalAction>>>,
+) {
+    let settings = match Settings::from_values(&state.llama_url, &state.model) {
+        Ok(s) => s,
+        Err(err) => {
+            mark_task_failed(&state, &task_id, format!("Invalid model settings: {err}"));
+            return;
+        }
+    };
+    let egress_policy = if payload.cloud_opt_in.unwrap_or(false) {
+        EgressPolicy::CloudOptIn {
+            allow_task_text: true,
+            allow_redacted_snapshots: true,
+            allow_screenshots: false,
+        }
+    } else {
+        EgressPolicy::LocalOnly
+    };
+    let provider = match OpenAiCompatibleProvider::new(settings, egress_policy) {
+        Ok(p) => p,
+        Err(err) => {
+            mark_task_failed(&state, &task_id, format!("Provider init failed: {err}"));
+            return;
+        }
+    };
+
+    let policy = tool_config::status().unwrap_or_default();
+    let packages = discover_skill_packages().unwrap_or_default();
+    let model_for_retrieval = Settings::from_values(&state.llama_url, &state.model)
+        .ok()
+        .and_then(|s| ModelClient::new(s).ok());
+    let retrieved_v2 = retrieve_skills_v2(
+        &payload.task,
+        &packages,
+        model_for_retrieval.as_ref(),
+        &policy,
+        3,
+    )
+    .await;
+
+    let mut selected_skills = Vec::new();
+    let mut selected_packages = Vec::new();
+    let mut loaded_bodies = Vec::new();
+    for item in retrieved_v2 {
+        if item.capability_check.is_allowed() {
+            if let Ok(body) = load_skill_body(&item.package) {
+                selected_skills.push(format!(
+                    "{}@{} (score={:.2})",
+                    item.package.metadata.name, item.package.metadata.version, item.score
+                ));
+                selected_packages.push(item.package);
+                loaded_bodies.push(body);
+            }
+        }
+    }
+
+    let budget = LoopBudget {
+        max_steps: payload.max_steps.unwrap_or(12).max(1),
+        max_wall_clock: Duration::from_secs(payload.max_seconds.unwrap_or(120).max(1)),
+        max_total_tokens: payload.max_tokens.unwrap_or(32_000).max(1),
+        max_invalid_tool_calls: 3,
+        max_replans: 2,
+        max_consecutive_errors: 2,
+    };
+
+    let allow_ui_observation = policy
+        .iter()
+        .find(|(id, _)| *id == ToolId::UiObserve)
+        .map(|(_, mode)| *mode != ToolApprovalMode::Disabled)
+        .unwrap_or(false);
+    let verifier = RuntimeTaskVerifier {
+        allow_ui_observation,
+    };
+    let mut clarifier = ServiceClarifier;
+    let mut policy_gate = ServicePolicyGate {
+        state: Arc::clone(&state),
+        task_id: task_id.clone(),
+        cancelled: Arc::clone(&cancelled),
+        approval_response,
+    };
+    let mut executor = ServiceToolExecutor {
+        desktop: PlatformDesktopAdapter,
+        selected_skills: selected_packages,
+        snapshots: SnapshotRegistry::default(),
+    };
+
+    match run_agent_loop(
+        task_id.clone(),
+        &payload.task,
+        selected_skills,
+        &loaded_bodies,
+        &provider,
+        &mut policy_gate,
+        &mut executor,
+        &verifier,
+        &mut clarifier,
+        budget,
+        cancelled,
+    )
+    .await
+    {
+        Ok(report) => {
+            let _ = append_audit_entries(&report.audit_entries);
+            let mut tasks = state.tasks.lock().unwrap();
+            if let Some(managed) = tasks.get_mut(&task_id) {
+                managed.record.state = report.final_state;
+                managed.record.pending_approval = None;
+                managed.record.report = Some(report);
+            }
+        }
+        Err(err) => {
+            mark_task_failed(&state, &task_id, err.to_string());
+        }
+    }
+}
+
+fn mark_task_failed(state: &ServiceState, task_id: &str, message: String) {
+    let mut tasks = state.tasks.lock().unwrap();
+    if let Some(managed) = tasks.get_mut(task_id) {
+        managed.record.state = TaskState::Failed;
+        managed.record.pending_approval = None;
+        managed.record.report = Some(AgentReport {
+            task_id: task_id.to_owned(),
+            provider_id: "service".to_owned(),
+            final_state: TaskState::Failed,
+            state_history: vec![TaskState::Failed],
+            summary: message.clone(),
+            reason: Some(message),
+            pending_question: None,
+            steps_executed: 0,
+            replan_count: 0,
+            tokens_used: 0,
+            elapsed_ms: 0,
+            selected_skills: vec![],
+            verification_evidence: vec![],
+            trace: crate::trace::ExecutionTrace::new(),
+            audit_entries: vec![],
+        });
+    }
+}
+
+struct ServicePolicyGate {
+    state: Arc<ServiceState>,
+    task_id: String,
+    cancelled: Arc<AtomicBool>,
+    approval_response: Arc<Mutex<Option<ApprovalAction>>>,
+}
+
+impl ToolPolicyGate for ServicePolicyGate {
+    fn authorize(&mut self, call: &ValidatedToolCall, risk: RiskLevel) -> Result<AuditDecision> {
+        let Some(tool_id) = call.tool_id() else {
+            return Ok(AuditDecision::Allowed);
+        };
+        let mode = tool_config::status()?
+            .into_iter()
+            .find(|(id, _)| *id == tool_id)
+            .map(|(_, m)| m)
+            .unwrap_or_else(|| tool_id.default_mode());
+
+        match mode {
+            ToolApprovalMode::Disabled => Ok(AuditDecision::DeniedByPolicy),
+            ToolApprovalMode::Auto if risk != RiskLevel::High => Ok(AuditDecision::AutoApproved),
+            ToolApprovalMode::Ask | ToolApprovalMode::Auto => {
+                // Expose pending approval over IPC and wait for client response.
+                {
+                    *self.approval_response.lock().unwrap() = None;
+                    let mut tasks = self.state.tasks.lock().unwrap();
+                    if let Some(managed) = tasks.get_mut(&self.task_id) {
+                        managed.record.state = TaskState::AwaitingApproval;
+                        managed.record.pending_approval = Some(PendingApproval {
+                            primitive: call.primitive_name().to_owned(),
+                            risk_level: risk,
+                            summary: call.sanitized_summary(),
+                        });
+                    }
+                }
+                let deadline = Instant::now() + APPROVAL_WAIT_TIMEOUT;
+                loop {
+                    if self.cancelled.load(Ordering::Relaxed) {
+                        return Ok(AuditDecision::Cancelled);
+                    }
+                    if let Some(action) = self.approval_response.lock().unwrap().take() {
+                        let mut tasks = self.state.tasks.lock().unwrap();
+                        if let Some(managed) = tasks.get_mut(&self.task_id) {
+                            managed.record.state = TaskState::Executing;
+                            managed.record.pending_approval = None;
+                        }
+                        return Ok(match action {
+                            ApprovalAction::Approve => AuditDecision::ApprovedByUser,
+                            ApprovalAction::Deny => AuditDecision::DeniedByUser,
+                            ApprovalAction::Cancel => AuditDecision::Cancelled,
+                        });
+                    }
+                    if Instant::now() >= deadline {
+                        let mut tasks = self.state.tasks.lock().unwrap();
+                        if let Some(managed) = tasks.get_mut(&self.task_id) {
+                            managed.record.pending_approval = None;
+                        }
+                        return Ok(AuditDecision::DeniedByUser);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+}
+
+struct ServiceClarifier;
+
+impl UserClarifier for ServiceClarifier {
+    fn ask(&mut self, _question: &str, _reason: &str) -> Result<Option<String>> {
+        // Non-interactive background service pauses cleanly as Partial with pending_question.
+        Ok(None)
+    }
+}
+
+struct ServiceToolExecutor {
+    desktop: PlatformDesktopAdapter,
+    selected_skills: Vec<SkillV2Package>,
+    snapshots: SnapshotRegistry,
+}
+
+impl ToolExecutor for ServiceToolExecutor {
+    fn execute<'a>(
+        &'a mut self,
+        call: &'a ValidatedToolCall,
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput>> {
+        Box::pin(async move {
+            match call {
+                ValidatedToolCall::AppLaunch { application } => {
+                    let pid = self.desktop.launch(*application)?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Launched {} (pid {pid}).", application.display_name()),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::AppAttach { application } => {
+                    let title = desktop::attach_app(*application).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "Attached to {} (title: {title}).",
+                            application.display_name()
+                        ),
+                        verified: true,
+                        egress_class: Some(EgressClass::RedactedSnapshot),
+                    })
+                }
+                ValidatedToolCall::UiObserve { application } => {
+                    let obs = desktop::observe(*application).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: serde_json::to_string(&obs)?,
+                        verified: true,
+                        egress_class: Some(EgressClass::RedactedSnapshot),
+                    })
+                }
+                ValidatedToolCall::UiSnapshot { application } => {
+                    let snap_id = self.snapshots.allocate_snapshot_id();
+                    let (snapshot, refs) =
+                        desktop::snapshot_active_window(*application, snap_id).await?;
+                    self.snapshots.register(*application, snap_id, refs);
+                    Ok(ToolExecutionOutput {
+                        summary: serde_json::to_string(&snapshot)?,
+                        verified: true,
+                        egress_class: Some(EgressClass::RedactedSnapshot),
+                    })
+                }
+                ValidatedToolCall::UiClick {
+                    application,
+                    element_ref,
+                } => {
+                    let entry = self.snapshots.resolve(*application, element_ref)?.clone();
+                    desktop::click_element(*application, &entry).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Clicked {element_ref}."),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiType {
+                    application,
+                    element_ref,
+                    text,
+                } => {
+                    let entry = self.snapshots.resolve(*application, element_ref)?.clone();
+                    desktop::type_into_element(*application, &entry, text).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Entered {} bytes into {element_ref}.", text.len()),
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiKey { application, key } => {
+                    desktop::press_key_chord(*application, key).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Sent key '{key}'."),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiScroll {
+                    application,
+                    direction,
+                    amount,
+                } => {
+                    desktop::scroll_active_window(*application, *direction, *amount).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Scrolled {direction:?} by {amount}."),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiSelect {
+                    application,
+                    element_ref,
+                    option,
+                } => {
+                    let entry = self.snapshots.resolve(*application, element_ref)?.clone();
+                    desktop::select_element_option(*application, &entry, option).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Selected option in {element_ref}."),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiFocus {
+                    application,
+                    element_ref,
+                } => {
+                    let entry = self.snapshots.resolve(*application, element_ref)?.clone();
+                    desktop::focus_element(*application, &entry).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Focused {element_ref}."),
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiScreenshot { application } => {
+                    let cap = desktop::capture_target_window_screenshot(*application).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: serde_json::to_string(&cap)?,
+                        verified: true,
+                        egress_class: Some(EgressClass::Screenshot),
+                    })
+                }
+                ValidatedToolCall::BrowserNavigate { url } => {
+                    let pid = self.desktop.navigate(url)?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Opened Firefox (pid {pid})."),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::WorkspaceRead { path } => {
+                    let content = fs::read_to_string(path)?;
+                    Ok(ToolExecutionOutput {
+                        summary: content,
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::WorkspaceWrite { path, content } => {
+                    let p = std::path::Path::new(path);
+                    if p.exists() {
+                        bail!("Refusing to overwrite existing file '{path}'");
+                    }
+                    fs::write(p, content)?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Created '{path}' ({} bytes).", content.len()),
+                        verified: p.is_file(),
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::SkillReadReference { skill, reference } => {
+                    let pkg = self
+                        .selected_skills
+                        .iter()
+                        .find(|p| p.metadata.name == *skill)
+                        .with_context(|| format!("Skill '{skill}' not loaded"))?;
+                    let content = read_skill_reference(pkg, reference)?;
+                    Ok(ToolExecutionOutput {
+                        summary: content,
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::RecipeRun { .. } => {
+                    bail!("recipe.run over background service IPC requires interactive CLI runner")
+                }
+                ValidatedToolCall::TaskAskUser { question, .. } => Ok(ToolExecutionOutput {
+                    summary: question.clone(),
+                    verified: false,
+                    egress_class: None,
+                }),
+                ValidatedToolCall::TaskComplete { summary } => Ok(ToolExecutionOutput {
+                    summary: summary.clone(),
+                    verified: false,
+                    egress_class: None,
+                }),
+            }
+        })
+    }
+}
+
+/// Start the user-session Unix domain socket IPC server until `shutdown` or Ctrl+C.
+#[cfg(unix)]
+pub async fn serve_uds(config: ServiceConfig, shutdown: Arc<AtomicBool>) -> Result<()> {
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+    let sock_dir = config
+        .socket_path
+        .parent()
+        .context("Socket path has no parent directory")?;
+    ensure_private_directory(sock_dir, "service socket")?;
+
+    if config.socket_path.exists() {
+        fs::remove_file(&config.socket_path).with_context(|| {
+            format!(
+                "Could not remove stale socket file {}",
+                config.socket_path.display()
+            )
+        })?;
+    }
+
+    let auth_token = write_fresh_auth_token(&config.token_path)?;
+    let listener = UnixListener::bind(&config.socket_path).with_context(|| {
+        format!(
+            "Could not bind Unix domain socket at {}",
+            config.socket_path.display()
+        )
+    })?;
+    fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o600))
+        .context("Could not set 0600 permissions on IPC socket")?;
+    listener.set_nonblocking(true)?;
+
+    let state = Arc::new(ServiceState::new(
+        auth_token,
+        config.llama_url,
+        config.model,
+        Arc::clone(&shutdown),
+    ));
+
+    let ctrl_c_flag = Arc::clone(&shutdown);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            ctrl_c_flag.store(true, Ordering::Relaxed);
+        }
+    });
+
+    eprintln!(
+        "ForgeOS background service listening on {} (pid {}).",
+        config.socket_path.display(),
+        std::process::id()
+    );
+
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((mut stream, _addr)) => {
+                let state_ref = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    let response = match reader.read_line(&mut line) {
+                        Ok(0) => return,
+                        Ok(n) if n > MAX_IPC_MESSAGE_BYTES => {
+                            IpcResponse::err("unknown", "IPC request exceeds maximum byte limit")
+                        }
+                        Ok(_) => match parse_request_line(line.trim()) {
+                            Ok(req) => state_ref.handle_request(req),
+                            Err(err) => IpcResponse::err("unknown", err.to_string()),
+                        },
+                        Err(err) => IpcResponse::err("unknown", format!("IPC read error: {err}")),
+                    };
+                    if let Ok(mut bytes) = serde_json::to_vec(&response) {
+                        bytes.push(b'\n');
+                        let _ = stream.write_all(&bytes);
+                        let _ = stream.flush();
+                    }
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(err) => {
+                eprintln!("IPC accept error: {err}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&config.socket_path);
+    let _ = fs::remove_file(&config.token_path);
+    eprintln!("ForgeOS background service stopped cleanly.");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub async fn serve_uds(_config: ServiceConfig, _shutdown: Arc<AtomicBool>) -> Result<()> {
+    bail!("Unix domain socket background service is currently supported only on Unix platforms")
+}

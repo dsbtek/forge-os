@@ -7,6 +7,7 @@ mod mcp;
 mod model;
 mod planning;
 mod policy;
+mod service;
 mod skills;
 mod storage;
 mod trace;
