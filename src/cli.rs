@@ -22,7 +22,9 @@ use crate::{
         Cli, Command, DraftsCommand, HistoryCommand, McpCommand, PolicyCommand, Settings,
         SkillsV2Command, VoiceCommand,
     },
-    desktop::{self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent},
+    desktop::{
+        self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent, SnapshotRegistry,
+    },
     history::{self, SkillRunOutcome},
     mcp,
     model::{
@@ -806,6 +808,7 @@ impl ToolPolicyGate for CliPolicyGate {
 struct CliToolExecutor {
     desktop: PlatformDesktopAdapter,
     selected_skills: Vec<SkillV2Package>,
+    snapshots: SnapshotRegistry,
 }
 
 impl CliToolExecutor {
@@ -813,6 +816,7 @@ impl CliToolExecutor {
         Self {
             desktop: PlatformDesktopAdapter,
             selected_skills,
+            snapshots: SnapshotRegistry::default(),
         }
     }
 }
@@ -833,6 +837,123 @@ impl ToolExecutor for CliToolExecutor {
                         ),
                         verified: false,
                         egress_class: None,
+                    })
+                }
+                ValidatedToolCall::AppAttach { application } => {
+                    let title = desktop::attach_app(*application).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "Attached to {} (active window title: {title}).",
+                            application.display_name()
+                        ),
+                        verified: true,
+                        egress_class: Some(EgressClass::RedactedSnapshot),
+                    })
+                }
+                ValidatedToolCall::UiSnapshot { application } => {
+                    let snap_id = self.snapshots.allocate_snapshot_id();
+                    let (snapshot, refs) =
+                        desktop::snapshot_active_window(*application, snap_id).await?;
+                    self.snapshots.register(*application, snap_id, refs);
+                    Ok(ToolExecutionOutput {
+                        summary: serde_json::to_string(&snapshot)?,
+                        verified: true,
+                        egress_class: Some(EgressClass::RedactedSnapshot),
+                    })
+                }
+                ValidatedToolCall::UiClick {
+                    application,
+                    element_ref,
+                } => {
+                    let entry = self.snapshots.resolve(*application, element_ref)?.clone();
+                    desktop::click_element(*application, &entry).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "Clicked {element_ref} ({}) in {}.",
+                            entry.role,
+                            application.display_name()
+                        ),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiType {
+                    application,
+                    element_ref,
+                    text,
+                } => {
+                    let entry = self.snapshots.resolve(*application, element_ref)?.clone();
+                    desktop::type_into_element(*application, &entry, text).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "Entered {} byte(s) into {element_ref} in {} (readback verified).",
+                            text.len(),
+                            application.display_name()
+                        ),
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiKey { application, key } => {
+                    desktop::press_key_chord(*application, key).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Sent key '{key}' to {}.", application.display_name()),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiScroll {
+                    application,
+                    direction,
+                    amount,
+                } => {
+                    desktop::scroll_active_window(*application, *direction, *amount).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "Scrolled {} {direction:?} by {amount}.",
+                            application.display_name()
+                        ),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiSelect {
+                    application,
+                    element_ref,
+                    option,
+                } => {
+                    let entry = self.snapshots.resolve(*application, element_ref)?.clone();
+                    desktop::select_element_option(*application, &entry, option).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "Selected option in {element_ref} for {}.",
+                            application.display_name()
+                        ),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiFocus {
+                    application,
+                    element_ref,
+                } => {
+                    let entry = self.snapshots.resolve(*application, element_ref)?.clone();
+                    desktop::focus_element(*application, &entry).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "Focused {element_ref} in {}.",
+                            application.display_name()
+                        ),
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiScreenshot { application } => {
+                    let cap = desktop::capture_target_window_screenshot(*application).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: serde_json::to_string(&cap)?,
+                        verified: true,
+                        egress_class: Some(EgressClass::Screenshot),
                     })
                 }
                 ValidatedToolCall::UiObserve { application } => {

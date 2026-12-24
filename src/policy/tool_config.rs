@@ -29,6 +29,9 @@ pub enum ToolId {
     #[value(name = "ui.type_text")]
     #[serde(rename = "ui.type_text")]
     UiTypeText,
+    #[value(name = "ui.screenshot")]
+    #[serde(rename = "ui.screenshot")]
+    UiScreenshot,
     #[value(name = "browser.navigate")]
     #[serde(rename = "browser.navigate")]
     BrowserNavigate,
@@ -53,11 +56,12 @@ pub enum ToolId {
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 11] = [
+    pub const ALL: [ToolId; 12] = [
         Self::AppLaunch,
         Self::UiObserve,
         Self::UiActivate,
         Self::UiTypeText,
+        Self::UiScreenshot,
         Self::BrowserNavigate,
         Self::DocumentCreate,
         Self::DocumentEdit,
@@ -73,6 +77,7 @@ impl ToolId {
             Self::UiObserve => "ui.observe",
             Self::UiActivate => "ui.activate",
             Self::UiTypeText => "ui.type_text",
+            Self::UiScreenshot => "ui.screenshot",
             Self::BrowserNavigate => "browser.navigate",
             Self::DocumentCreate => "document.create",
             Self::DocumentEdit => "document.edit",
@@ -90,6 +95,7 @@ impl ToolId {
             }
             Self::UiActivate
             | Self::UiTypeText
+            | Self::UiScreenshot
             | Self::DocumentCreate
             | Self::DocumentEdit
             | Self::WebSearch

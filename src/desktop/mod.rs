@@ -1,3 +1,5 @@
+use std::{collections::HashMap, path::PathBuf};
+
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 
@@ -94,7 +96,7 @@ pub(crate) fn validate_document_text_match(text: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, ValueEnum)]
 pub enum LaunchTarget {
     Firefox,
     Writer,
@@ -199,7 +201,9 @@ mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    activate_button, launch, navigate, observe, record_teaching, type_text,
+    activate_button, attach_app, capture_target_window_screenshot, click_element, focus_element,
+    launch, navigate, observe, press_key_chord, record_teaching, scroll_active_window,
+    select_element_option, snapshot_active_window, type_into_element, type_text,
     verify_document_text_contains, verify_navigation, verify_navigation_origin,
     verify_window_title, wait_for_active_window,
 };
@@ -264,6 +268,209 @@ pub async fn record_teaching(_target: LaunchTarget) -> Result<Option<Vec<Semanti
     bail!("Desktop teaching capture is currently supported only on Linux")
 }
 
+#[cfg(not(target_os = "linux"))]
+pub async fn attach_app(_target: LaunchTarget) -> Result<String> {
+    bail!("Application attach is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn snapshot_active_window(
+    _target: LaunchTarget,
+    _snapshot_id: u64,
+) -> Result<(UiSnapshot, HashMap<String, ElementRefTarget>)> {
+    bail!("UI snapshot is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn click_element(_target: LaunchTarget, _entry: &ElementRefTarget) -> Result<()> {
+    bail!("Generic UI click is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn type_into_element(
+    _target: LaunchTarget,
+    _entry: &ElementRefTarget,
+    _text: &str,
+) -> Result<()> {
+    bail!("Generic UI text entry is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn focus_element(_target: LaunchTarget, _entry: &ElementRefTarget) -> Result<()> {
+    bail!("Generic UI focus is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn select_element_option(
+    _target: LaunchTarget,
+    _entry: &ElementRefTarget,
+    _option: &str,
+) -> Result<()> {
+    bail!("Generic UI select is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn scroll_active_window(
+    _target: LaunchTarget,
+    _direction: ScrollDirection,
+    _amount: u8,
+) -> Result<()> {
+    bail!("UI scroll is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn press_key_chord(_target: LaunchTarget, _key: &str) -> Result<()> {
+    bail!("UI key chord is currently supported only on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn capture_target_window_screenshot(_target: LaunchTarget) -> Result<ScreenshotCapture> {
+    bail!("Target-window screenshot capture is currently supported only on Linux")
+}
+
+// --- Phase 3: Generic desktop control types ---
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SnapshotNode {
+    pub element_ref: String,
+    pub depth: usize,
+    pub role: String,
+    pub name: String,
+    pub enabled: bool,
+    pub editable: bool,
+    pub focusable: bool,
+    pub actions: Vec<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct UiSnapshot {
+    pub snapshot_id: u64,
+    pub application: &'static str,
+    pub window_title: String,
+    pub truncated: bool,
+    pub nodes: Vec<SnapshotNode>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ElementRefTarget {
+    pub snapshot_id: u64,
+    pub application: LaunchTarget,
+    pub bus_name: String,
+    pub object_path: String,
+    pub role: String,
+}
+
+/// Session-scoped registry mapping opaque element references (`s1:e4`) to live AT-SPI targets.
+/// Automatically invalidates older snapshots per application so stale references are refused.
+#[derive(Default)]
+pub struct SnapshotRegistry {
+    next_id: u64,
+    latest_by_app: HashMap<LaunchTarget, (u64, HashMap<String, ElementRefTarget>)>,
+}
+
+impl SnapshotRegistry {
+    pub fn allocate_snapshot_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn register(
+        &mut self,
+        target: LaunchTarget,
+        snapshot_id: u64,
+        entries: HashMap<String, ElementRefTarget>,
+    ) {
+        self.latest_by_app.insert(target, (snapshot_id, entries));
+    }
+
+    pub fn resolve(&self, target: LaunchTarget, element_ref: &str) -> Result<&ElementRefTarget> {
+        validate_element_ref(element_ref)?;
+        let Some((latest_id, map)) = self.latest_by_app.get(&target) else {
+            bail!(
+                "No active UI snapshot for {}; call ui.snapshot before targeting '{element_ref}'",
+                target.display_name()
+            );
+        };
+        let Some(entry) = map.get(element_ref) else {
+            bail!(
+                "Element reference '{element_ref}' is unknown or stale for {} (latest snapshot s{latest_id}); take a fresh ui.snapshot",
+                target.display_name()
+            );
+        };
+        if entry.snapshot_id != *latest_id || entry.application != target {
+            bail!("Element reference '{element_ref}' does not belong to the latest snapshot");
+        }
+        Ok(entry)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ScreenshotCapture {
+    pub application: &'static str,
+    pub mime_type: &'static str,
+    pub bytes_len: usize,
+    pub path: PathBuf,
+    pub note: &'static str,
+}
+
+pub fn validate_element_ref(raw: &str) -> Result<()> {
+    let valid = raw.len() >= 4
+        && raw.len() <= 32
+        && raw.starts_with('s')
+        && raw
+            .split_once(":e")
+            .is_some_and(|(s, e)| {
+                !s[1..].is_empty()
+                    && s[1..].bytes().all(|b| b.is_ascii_digit())
+                    && !e.is_empty()
+                    && e.bytes().all(|b| b.is_ascii_digit())
+            });
+    if !valid {
+        bail!("Invalid element_ref '{raw}' (expected opaque snapshot reference like 's1:e4')");
+    }
+    Ok(())
+}
+
+const ALLOWED_KEY_CHORDS: &[&str] = &[
+    "Return",
+    "Escape",
+    "Tab",
+    "BackSpace",
+    "Delete",
+    "Up",
+    "Down",
+    "Left",
+    "Right",
+    "Home",
+    "End",
+    "Page_Up",
+    "Page_Down",
+    "Ctrl+s",
+    "Ctrl+a",
+    "Ctrl+c",
+    "Ctrl+v",
+    "Ctrl+z",
+    "Ctrl+f",
+    "Ctrl+w",
+    "Ctrl+l",
+];
+
+pub fn validate_key_chord(key: &str) -> Result<()> {
+    if !ALLOWED_KEY_CHORDS.contains(&key) {
+        bail!("Unsupported or disallowed key chord '{key}'");
+    }
+    Ok(())
+}
+
 #[derive(serde::Serialize)]
 pub struct Observation {
     pub application: &'static str,
@@ -289,10 +496,13 @@ pub struct SemanticEvent {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::{
         navigation_origin_matches, normalize_navigation_url, validate_accessible_button_name,
-        validate_accessible_text_entry_name, validate_document_text_match, validate_ui_text,
-        validate_window_title, window_title_matches, MAX_UI_TEXT_BYTES,
+        validate_accessible_text_entry_name, validate_document_text_match, validate_element_ref,
+        validate_key_chord, validate_ui_text, validate_window_title, window_title_matches,
+        ElementRefTarget, LaunchTarget, SnapshotRegistry, MAX_UI_TEXT_BYTES,
     };
 
     #[test]
@@ -397,5 +607,42 @@ mod tests {
             "Document - Writer"
         ));
         assert!(!window_title_matches("Document - Writer", "Writer"));
+    }
+
+    #[test]
+    fn snapshot_registry_refuses_stale_and_cross_app_element_refs() {
+        let mut reg = SnapshotRegistry::default();
+        let s1 = reg.allocate_snapshot_id();
+        let mut map1 = HashMap::new();
+        map1.insert(
+            format!("s{s1}:e1"),
+            ElementRefTarget {
+                snapshot_id: s1,
+                application: LaunchTarget::Firefox,
+                bus_name: ":1.10".to_owned(),
+                object_path: "/org/a11y/atspi/accessible/1".to_owned(),
+                role: "PushButton".to_owned(),
+            },
+        );
+        reg.register(LaunchTarget::Firefox, s1, map1);
+        assert!(reg.resolve(LaunchTarget::Firefox, "s1:e1").is_ok());
+        assert!(reg.resolve(LaunchTarget::Writer, "s1:e1").is_err());
+
+        // New snapshot invalidates s1:e1
+        let s2 = reg.allocate_snapshot_id();
+        reg.register(LaunchTarget::Firefox, s2, HashMap::new());
+        assert!(reg.resolve(LaunchTarget::Firefox, "s1:e1").is_err());
+    }
+
+    #[test]
+    fn validates_element_refs_and_key_chords() {
+        assert!(validate_element_ref("s1:e4").is_ok());
+        assert!(validate_element_ref("/org/a11y/path").is_err());
+        assert!(validate_element_ref("s1:e").is_err());
+
+        assert!(validate_key_chord("Return").is_ok());
+        assert!(validate_key_chord("Ctrl+s").is_ok());
+        assert!(validate_key_chord("Alt+F4").is_err());
+        assert!(validate_key_chord("Super+l").is_err());
     }
 }

@@ -148,6 +148,7 @@ pub fn capability_to_tool_id(cap: &str) -> Option<ToolId> {
         "ui.observe" | "ui.snapshot" => Some(ToolId::UiObserve),
         "ui.click" | "ui.select" | "ui.focus" | "ui.scroll" => Some(ToolId::UiActivate),
         "ui.type" | "ui.key" => Some(ToolId::UiTypeText),
+        "ui.screenshot" => Some(ToolId::UiScreenshot),
         "browser.navigate" => Some(ToolId::BrowserNavigate),
         "workspace.read" | "fs.read" => Some(ToolId::WorkspaceRead),
         "workspace.write" | "fs.write" => Some(ToolId::WorkspaceWrite),

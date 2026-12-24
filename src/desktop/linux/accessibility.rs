@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use atspi::{
@@ -6,9 +6,11 @@ use atspi::{
         focus::FocusEvent,
         object::{ChildrenChangedEvent, SelectionChangedEvent, StateChangedEvent},
     },
-    proxy::accessible::ObjectRefExt,
+    proxy::accessible::{AccessibleProxy, ObjectRefExt},
     proxy::action::ActionProxy,
+    proxy::component::ComponentProxy,
     proxy::editable_text::EditableTextProxy,
+    proxy::selection::SelectionProxy,
     proxy::text::TextProxy,
     AccessibilityConnection, Event, FocusEvents, ObjectEvents, ObjectRefOwned, Role, State,
 };
@@ -19,9 +21,13 @@ use tokio::{
 };
 
 use crate::desktop::{
-    navigation_origin_matches, LaunchTarget, NavigationVerification, Observation, ObservedNode,
-    SemanticEvent, MAX_SEMANTIC_EVENTS,
+    navigation_origin_matches, ElementRefTarget, LaunchTarget, NavigationVerification, Observation,
+    ObservedNode, SemanticEvent, SnapshotNode, UiSnapshot, MAX_SEMANTIC_EVENTS,
 };
+
+const MAX_SNAPSHOT_NODES: usize = 128;
+const MAX_SNAPSHOT_DEPTH: usize = 8;
+const MAX_SNAPSHOT_CHILDREN: usize = 24;
 
 const MAX_DEPTH: usize = 5;
 const MAX_NODES: usize = 64;
@@ -97,6 +103,392 @@ pub async fn verify_window_title(target: LaunchTarget, expected_title: &str) -> 
     )
     .await
     .context("Active-window title verification timed out after 10 seconds")?
+}
+
+// --- Phase 3: Generic desktop control over AT-SPI2 ---
+
+pub async fn attach_app(target: LaunchTarget) -> Result<String> {
+    timeout(OBSERVATION_TIMEOUT, attach_app_inner(target))
+        .await
+        .context("AT-SPI attach timed out after 10 seconds")?
+}
+
+async fn attach_app_inner(target: LaunchTarget) -> Result<String> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let (_, active_window) = resolve_active_window(&connection, target).await?;
+    let proxy = active_window
+        .as_accessible_proxy(connection.connection())
+        .await
+        .context("Could not inspect the active window")?;
+    let title = proxy
+        .name()
+        .await
+        .context("Could not read the active window title")?;
+    Ok(bounded_name(&title))
+}
+
+pub async fn snapshot_active_window(
+    target: LaunchTarget,
+    snapshot_id: u64,
+) -> Result<(UiSnapshot, HashMap<String, ElementRefTarget>)> {
+    timeout(
+        OBSERVATION_TIMEOUT,
+        snapshot_active_window_inner(target, snapshot_id),
+    )
+    .await
+    .context("AT-SPI UI snapshot timed out after 10 seconds")?
+}
+
+async fn snapshot_active_window_inner(
+    target: LaunchTarget,
+    snapshot_id: u64,
+) -> Result<(UiSnapshot, HashMap<String, ElementRefTarget>)> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let (_, active_window) = resolve_active_window(&connection, target).await?;
+    let win_proxy = active_window
+        .as_accessible_proxy(connection.connection())
+        .await
+        .context("Could not inspect active window")?;
+    let window_title = bounded_name(
+        &win_proxy
+            .name()
+            .await
+            .unwrap_or_else(|_| target.display_name().to_owned()),
+    );
+
+    let mut pending = vec![(active_window, 0usize)];
+    let mut nodes = Vec::new();
+    let mut refs = HashMap::new();
+    let mut truncated = false;
+    let mut next_elem = 1usize;
+
+    while let Some((reference, depth)) = pending.pop() {
+        if reference.is_null() {
+            continue;
+        }
+        let proxy = match reference.as_accessible_proxy(connection.connection()).await {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let role = match proxy.get_role().await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        // Skip arbitrary web-page DOM content inside Firefox for prompt-injection safety.
+        if target == LaunchTarget::Firefox
+            && matches!(role, Role::DocumentWeb | Role::DocumentFrame)
+        {
+            continue;
+        }
+
+        let name = proxy.name().await.unwrap_or_default();
+        let state = proxy.get_state().await.unwrap_or_default();
+        let enabled = state.contains(State::Enabled) && state.contains(State::Sensitive);
+        let editable = state.contains(State::Editable);
+        let focusable = state.contains(State::Focusable);
+
+        let mut actions = Vec::new();
+        if let Some(dest) = reference.name_as_str() {
+            if let Ok(action_proxy) = ActionProxy::builder(connection.connection())
+                .destination(dest)
+                .and_then(|b| b.path(reference.path_as_str()))
+            {
+                if let Ok(built) = action_proxy.build().await {
+                    if let Ok(list) = built.get_actions().await {
+                        for act in list.into_iter().take(6) {
+                            if !act.name.trim().is_empty() {
+                                actions.push(act.name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let element_ref = format!("s{snapshot_id}:e{next_elem}");
+        next_elem += 1;
+        if let Some(bus_name) = reference.name_as_str() {
+            refs.insert(
+                element_ref.clone(),
+                ElementRefTarget {
+                    snapshot_id,
+                    application: target,
+                    bus_name: bus_name.to_owned(),
+                    object_path: reference.path_as_str().to_owned(),
+                    role: format!("{role:?}"),
+                },
+            );
+        }
+
+        nodes.push(SnapshotNode {
+            element_ref,
+            depth,
+            role: format!("{role:?}"),
+            name: bounded_name(&name),
+            enabled,
+            editable,
+            focusable,
+            actions,
+        });
+
+        let child_count = proxy.child_count().await.unwrap_or(0).max(0) as usize;
+        if depth >= MAX_SNAPSHOT_DEPTH {
+            if child_count > 0 {
+                truncated = true;
+            }
+            continue;
+        }
+        let child_limit = child_count.min(MAX_SNAPSHOT_CHILDREN);
+        if child_count > child_limit {
+            truncated = true;
+        }
+        let available = MAX_SNAPSHOT_NODES.saturating_sub(nodes.len() + pending.len());
+        if child_limit > available {
+            truncated = true;
+        }
+        for index in (0..child_limit.min(available)).rev() {
+            if let Ok(child) = proxy.get_child_at_index(index as i32).await {
+                if !child.is_null() {
+                    pending.push((child, depth + 1));
+                }
+            }
+        }
+    }
+
+    Ok((
+        UiSnapshot {
+            snapshot_id,
+            application: target.id(),
+            window_title,
+            truncated,
+            nodes,
+        },
+        refs,
+    ))
+}
+
+async fn verify_foreground_and_proxy<'a>(
+    connection: &'a AccessibilityConnection,
+    target: LaunchTarget,
+    entry: &ElementRefTarget,
+) -> Result<AccessibleProxy<'a>> {
+    let (app_root, _) = resolve_active_window(connection, target).await?;
+    let app_bus = app_root
+        .name_as_str()
+        .context("Active application has no accessibility bus name")?;
+    if entry.bus_name != app_bus {
+        bail!(
+            "Refused action: element target bus does not match active {} window",
+            target.display_name()
+        );
+    }
+    let proxy = AccessibleProxy::builder(connection.connection())
+        .destination(entry.bus_name.clone())?
+        .path(entry.object_path.clone())?
+        .build()
+        .await
+        .context("Could not bind to target element; take a fresh ui.snapshot")?;
+    let state = proxy
+        .get_state()
+        .await
+        .context("Could not inspect target element state")?;
+    if !state.contains(State::Showing) || !state.contains(State::Visible) {
+        bail!("Refused action: target element is no longer visible/showing");
+    }
+    Ok(proxy)
+}
+
+pub async fn click_element(target: LaunchTarget, entry: &ElementRefTarget) -> Result<()> {
+    timeout(OBSERVATION_TIMEOUT, click_element_inner(target, entry))
+        .await
+        .context("AT-SPI click timed out after 10 seconds")?
+}
+
+async fn click_element_inner(target: LaunchTarget, entry: &ElementRefTarget) -> Result<()> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let proxy = verify_foreground_and_proxy(&connection, target, entry).await?;
+    let state = proxy.get_state().await?;
+    if !state.contains(State::Enabled) || !state.contains(State::Sensitive) {
+        bail!("Refused ui.click: target element is disabled or insensitive");
+    }
+    let action_proxy = ActionProxy::builder(connection.connection())
+        .destination(entry.bus_name.clone())?
+        .path(entry.object_path.clone())?
+        .build()
+        .await
+        .context("Target element does not expose an accessibility action interface")?;
+    let actions = action_proxy
+        .get_actions()
+        .await
+        .context("Could not list actions on target element")?;
+    let idx = actions
+        .iter()
+        .position(|a| {
+            matches!(
+                a.name.to_ascii_lowercase().as_str(),
+                "click" | "press" | "activate"
+            )
+        })
+        .or_else(|| (!actions.is_empty()).then_some(0))
+        .context("Target element exposes no invokable actions")?;
+    action_proxy
+        .do_action(idx as i32)
+        .await
+        .context("Could not invoke accessibility click action")?;
+    Ok(())
+}
+
+pub async fn type_into_element(
+    target: LaunchTarget,
+    entry: &ElementRefTarget,
+    text: &str,
+) -> Result<()> {
+    crate::desktop::validate_ui_text(text)?;
+    timeout(
+        OBSERVATION_TIMEOUT,
+        type_into_element_inner(target, entry, text),
+    )
+    .await
+    .context("AT-SPI text entry timed out after 10 seconds")?
+}
+
+async fn type_into_element_inner(
+    target: LaunchTarget,
+    entry: &ElementRefTarget,
+    text: &str,
+) -> Result<()> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let proxy = verify_foreground_and_proxy(&connection, target, entry).await?;
+    let state = proxy.get_state().await?;
+    if !state.contains(State::Enabled)
+        || !state.contains(State::Sensitive)
+        || !state.contains(State::Editable)
+    {
+        bail!("Refused ui.type: target element is not enabled, sensitive, and editable");
+    }
+    let editable = EditableTextProxy::builder(connection.connection())
+        .destination(entry.bus_name.clone())?
+        .path(entry.object_path.clone())?
+        .build()
+        .await
+        .context("Target element does not expose EditableText")?;
+    let text_proxy = TextProxy::builder(connection.connection())
+        .destination(entry.bus_name.clone())?
+        .path(entry.object_path.clone())?
+        .build()
+        .await
+        .context("Target element does not expose Text for readback")?;
+
+    let existing_len = text_proxy.character_count().await.unwrap_or(0).max(0);
+    if existing_len == 0 {
+        editable
+            .set_text_contents(text)
+            .await
+            .context("Could not set text contents on target element")?;
+    } else {
+        editable
+            .insert_text(existing_len, text, text.chars().count() as i32)
+            .await
+            .context("Could not insert text into target element")?;
+    }
+    let new_len = text_proxy.character_count().await.unwrap_or(0).max(0);
+    let readback = text_proxy
+        .get_text(0, new_len)
+        .await
+        .context("Could not verify text readback")?;
+    if !readback.ends_with(text) {
+        bail!("Text readback verification did not match the requested text");
+    }
+    Ok(())
+}
+
+pub async fn focus_element(target: LaunchTarget, entry: &ElementRefTarget) -> Result<()> {
+    timeout(OBSERVATION_TIMEOUT, focus_element_inner(target, entry))
+        .await
+        .context("AT-SPI focus timed out after 10 seconds")?
+}
+
+async fn focus_element_inner(target: LaunchTarget, entry: &ElementRefTarget) -> Result<()> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let _ = verify_foreground_and_proxy(&connection, target, entry).await?;
+    let component = ComponentProxy::builder(connection.connection())
+        .destination(entry.bus_name.clone())?
+        .path(entry.object_path.clone())?
+        .build()
+        .await
+        .context("Target element does not expose Component interface")?;
+    if !component.grab_focus().await.context("grab_focus failed")? {
+        bail!("Target element declined focus");
+    }
+    Ok(())
+}
+
+pub async fn select_element_option(
+    target: LaunchTarget,
+    entry: &ElementRefTarget,
+    option: &str,
+) -> Result<()> {
+    crate::desktop::validate_accessible_button_name(option)?;
+    timeout(
+        OBSERVATION_TIMEOUT,
+        select_element_option_inner(target, entry, option),
+    )
+    .await
+    .context("AT-SPI select timed out after 10 seconds")?
+}
+
+async fn select_element_option_inner(
+    target: LaunchTarget,
+    entry: &ElementRefTarget,
+    option: &str,
+) -> Result<()> {
+    let connection = AccessibilityConnection::new()
+        .await
+        .context("Could not connect to the Linux accessibility bus")?;
+    let proxy = verify_foreground_and_proxy(&connection, target, entry).await?;
+    let child_count = proxy.child_count().await.unwrap_or(0).max(0) as usize;
+    let limit = child_count.min(MAX_SNAPSHOT_CHILDREN);
+    for idx in 0..limit {
+        let child = proxy.get_child_at_index(idx as i32).await?;
+        if child.is_null() {
+            continue;
+        }
+        let child_proxy = child.as_accessible_proxy(connection.connection()).await?;
+        if child_proxy.name().await.unwrap_or_default().trim() == option {
+            if let Ok(sel) = SelectionProxy::builder(connection.connection())
+                .destination(entry.bus_name.clone())?
+                .path(entry.object_path.clone())?
+                .build()
+                .await
+            {
+                if sel.select_child(idx as i32).await.unwrap_or(false) {
+                    return Ok(());
+                }
+            }
+            if let Some(dest) = child.name_as_str() {
+                if let Ok(act) = ActionProxy::builder(connection.connection())
+                    .destination(dest)?
+                    .path(child.path_as_str())?
+                    .build()
+                    .await
+                {
+                    act.do_action(0).await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    bail!("Option '{option}' was not found among selectable children of target element")
 }
 
 /// Poll for an active window belonging to `target` up to `max_wait`, supporting Ctrl+C cancellation.
