@@ -20,7 +20,7 @@ use crate::{
     },
     config::{
         Cli, Command, DraftsCommand, HistoryCommand, McpCommand, PolicyCommand, Settings,
-        VoiceCommand,
+        SkillsV2Command, VoiceCommand,
     },
     desktop::{self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent},
     history::{self, SkillRunOutcome},
@@ -34,7 +34,13 @@ use crate::{
         tool_config::{self, ToolApprovalMode, ToolId},
         validate_plan_for_task,
     },
-    skills::{self, catalog},
+    skills::{
+        self, catalog,
+        v2::{
+            check_skill_capabilities, discover_skill_packages, load_skill_body, load_skill_package,
+            read_skill_reference, resolve_skill_recipe_path, retrieve_skills_v2, SkillV2Package,
+        },
+    },
     trace::{ExecutionTrace, LifecycleStage, StageStatus},
     voice,
 };
@@ -583,6 +589,77 @@ pub async fn run() -> Result<()> {
                 })?
             );
         }
+        Command::SkillsV2 { action } => match action {
+            SkillsV2Command::List => {
+                let policy = tool_config::status()?;
+                let packages = discover_skill_packages()?;
+                let rows: Vec<_> = packages
+                    .iter()
+                    .map(|pkg| {
+                        let check = check_skill_capabilities(&pkg.metadata, &policy);
+                        serde_json::json!({
+                            "name": pkg.metadata.name,
+                            "version": pkg.metadata.version,
+                            "risk_level": pkg.metadata.risk_level,
+                            "description": pkg.metadata.description,
+                            "capabilities": pkg.metadata.capabilities,
+                            "references": pkg.available_references,
+                            "recipes": pkg.available_recipes,
+                            "policy_status": check,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            }
+            SkillsV2Command::Show { name } => {
+                let policy = tool_config::status()?;
+                let packages = discover_skill_packages()?;
+                let pkg = packages
+                    .into_iter()
+                    .find(|p| p.metadata.name == name)
+                    .with_context(|| format!("No v2 skill named '{name}' was found"))?;
+                let check = check_skill_capabilities(&pkg.metadata, &policy);
+                let body = load_skill_body(&pkg)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "metadata": pkg.metadata,
+                        "policy_status": check,
+                        "references": pkg.available_references,
+                        "recipes": pkg.available_recipes,
+                        "body": body.markdown,
+                    }))?
+                );
+            }
+            SkillsV2Command::Validate { path } => {
+                let pkg = load_skill_package(&path)?;
+                for recipe in &pkg.available_recipes {
+                    let recipe_path = resolve_skill_recipe_path(&pkg, recipe)?;
+                    skills::validate_manifest_file(&recipe_path)?;
+                }
+                println!(
+                    "Valid Skill v2 package {}@{} ({} reference(s), {} recipe(s)).",
+                    pkg.metadata.name,
+                    pkg.metadata.version,
+                    pkg.available_references.len(),
+                    pkg.available_recipes.len()
+                );
+            }
+            SkillsV2Command::Retrieve { task } => {
+                if task.trim().is_empty() {
+                    anyhow::bail!("Task must not be empty");
+                }
+                let policy = tool_config::status()?;
+                let packages = discover_skill_packages()?;
+                let model = Settings::from_values(&cli.llama_url, &cli.model)
+                    .ok()
+                    .and_then(|s| ModelClient::new(s).ok());
+                let retrieved =
+                    retrieve_skills_v2(&task, &packages, model.as_ref(), &policy, 3).await;
+                let summaries: Vec<_> = retrieved.iter().map(|s| s.summary()).collect();
+                println!("{}", serde_json::to_string_pretty(&summaries)?);
+            }
+        },
         Command::Agent {
             task,
             max_steps,
@@ -605,16 +682,43 @@ pub async fn run() -> Result<()> {
             };
             let provider = OpenAiCompatibleProvider::new(settings, egress_policy)?;
 
-            let docs = skills::load_active_skill_documents().unwrap_or_default();
+            // Level 1 progressive disclosure: retrieve v2 skills by metadata only & check policy.
+            let policy = tool_config::status()?;
+            let packages = discover_skill_packages().unwrap_or_default();
             let model_for_retrieval = Settings::from_values(&cli.llama_url, &cli.model)
                 .ok()
                 .and_then(|s| ModelClient::new(s).ok());
-            let retrieved =
-                skills::retrieve_skills(&task, &docs, model_for_retrieval.as_ref(), 3).await;
-            let selected_skills: Vec<String> = retrieved
-                .iter()
-                .map(|s| format!("{}@{}", s.manifest.id, s.manifest.version))
-                .collect();
+            let retrieved_v2 = retrieve_skills_v2(
+                &task,
+                &packages,
+                model_for_retrieval.as_ref(),
+                &policy,
+                3,
+            )
+            .await;
+
+            let mut selected_skills = Vec::new();
+            let mut selected_packages = Vec::new();
+            let mut loaded_bodies = Vec::new();
+            for item in retrieved_v2 {
+                if item.capability_check.is_allowed() {
+                    if let Ok(body) = load_skill_body(&item.package) {
+                        selected_skills.push(format!(
+                            "{}@{} (score={:.2})",
+                            item.package.metadata.name, item.package.metadata.version, item.score
+                        ));
+                        selected_packages.push(item.package);
+                        loaded_bodies.push(body);
+                    }
+                } else {
+                    eprintln!(
+                        "Refused skill {}@{}: {:?}",
+                        item.package.metadata.name,
+                        item.package.metadata.version,
+                        item.capability_check
+                    );
+                }
+            }
 
             let cancelled = Arc::new(AtomicBool::new(false));
             let cancel_flag = Arc::clone(&cancelled);
@@ -639,11 +743,12 @@ pub async fn run() -> Result<()> {
             };
 
             let mut policy_gate = CliPolicyGate;
-            let mut executor = CliToolExecutor::new();
+            let mut executor = CliToolExecutor::new(selected_packages);
             let report = run_agent_loop(
                 task_id,
                 &task,
                 selected_skills,
+                &loaded_bodies,
                 &provider,
                 &mut policy_gate,
                 &mut executor,
@@ -700,12 +805,14 @@ impl ToolPolicyGate for CliPolicyGate {
 
 struct CliToolExecutor {
     desktop: PlatformDesktopAdapter,
+    selected_skills: Vec<SkillV2Package>,
 }
 
 impl CliToolExecutor {
-    fn new() -> Self {
+    fn new(selected_skills: Vec<SkillV2Package>) -> Self {
         Self {
             desktop: PlatformDesktopAdapter,
+            selected_skills,
         }
     }
 }
@@ -765,6 +872,37 @@ impl ToolExecutor for CliToolExecutor {
                     Ok(ToolExecutionOutput {
                         summary: format!("Created '{path}' ({} bytes).", content.len()),
                         verified: p.is_file(),
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::SkillReadReference { skill, reference } => {
+                    let pkg = self
+                        .selected_skills
+                        .iter()
+                        .find(|p| p.metadata.name == *skill)
+                        .with_context(|| {
+                            format!("Skill '{skill}' is not loaded for the current task")
+                        })?;
+                    let content = read_skill_reference(pkg, reference)?;
+                    Ok(ToolExecutionOutput {
+                        summary: content,
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::RecipeRun { skill, recipe, url } => {
+                    let pkg = self
+                        .selected_skills
+                        .iter()
+                        .find(|p| p.metadata.name == *skill)
+                        .with_context(|| {
+                            format!("Skill '{skill}' is not loaded for the current task")
+                        })?;
+                    let recipe_path = resolve_skill_recipe_path(pkg, recipe)?;
+                    run_manifest_skill(&recipe_path, url.as_deref(), None).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Executed recipe '{skill}/{recipe}' under tool policy."),
+                        verified: true,
                         egress_class: None,
                     })
                 }

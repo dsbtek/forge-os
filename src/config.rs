@@ -132,6 +132,11 @@ pub enum Command {
         /// The computer task to plan
         task: String,
     },
+    /// Inspect, validate, or retrieve Phase 2 SKILL.md packages
+    SkillsV2 {
+        #[command(subcommand)]
+        action: SkillsV2Command,
+    },
     /// Run the Phase 1 bounded, policy-gated tool-calling agent loop
     Agent {
         /// Natural-language task for the agent
@@ -148,6 +153,27 @@ pub enum Command {
         /// Explicitly opt in to sending task text to a non-loopback cloud model endpoint
         #[arg(long, default_value_t = false)]
         cloud_opt_in: bool,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum SkillsV2Command {
+    /// List discovered SKILL.md packages and their policy status
+    List,
+    /// Show metadata, policy status, and full instructions for one v2 skill
+    Show {
+        /// Skill name (e.g. firefox-basics)
+        name: String,
+    },
+    /// Validate a SKILL.md package directory and any bundled recipes
+    Validate {
+        /// Path to a skill package directory containing SKILL.md
+        path: PathBuf,
+    },
+    /// Retrieve the most relevant v2 skills for a natural-language task
+    Retrieve {
+        /// Natural-language task description
+        task: String,
     },
 }
 

@@ -29,6 +29,12 @@ pub enum ValidatedToolCall {
     BrowserNavigate { url: String },
     WorkspaceRead { path: String },
     WorkspaceWrite { path: String, content: String },
+    SkillReadReference { skill: String, reference: String },
+    RecipeRun {
+        skill: String,
+        recipe: String,
+        url: Option<String>,
+    },
     TaskComplete { summary: String },
 }
 
@@ -40,6 +46,8 @@ impl ValidatedToolCall {
             Self::BrowserNavigate { .. } => "browser.navigate",
             Self::WorkspaceRead { .. } => "workspace.read",
             Self::WorkspaceWrite { .. } => "workspace.write",
+            Self::SkillReadReference { .. } => "skill.read_reference",
+            Self::RecipeRun { .. } => "recipe.run",
             Self::TaskComplete { .. } => "task.complete",
         }
     }
@@ -51,18 +59,22 @@ impl ValidatedToolCall {
             Self::BrowserNavigate { .. } => Some(ToolId::BrowserNavigate),
             Self::WorkspaceRead { .. } => Some(ToolId::WorkspaceRead),
             Self::WorkspaceWrite { .. } => Some(ToolId::WorkspaceWrite),
-            Self::TaskComplete { .. } => None,
+            Self::SkillReadReference { .. } | Self::RecipeRun { .. } | Self::TaskComplete { .. } => {
+                None
+            }
         }
     }
 
     pub fn risk_level(&self) -> RiskLevel {
         match self {
-            Self::UiObserve { .. } | Self::WorkspaceRead { .. } | Self::TaskComplete { .. } => {
-                RiskLevel::Low
-            }
+            Self::UiObserve { .. }
+            | Self::WorkspaceRead { .. }
+            | Self::SkillReadReference { .. }
+            | Self::TaskComplete { .. } => RiskLevel::Low,
             Self::AppLaunch { .. }
             | Self::BrowserNavigate { .. }
-            | Self::WorkspaceWrite { .. } => RiskLevel::Medium,
+            | Self::WorkspaceWrite { .. }
+            | Self::RecipeRun { .. } => RiskLevel::Medium,
         }
     }
 
@@ -81,6 +93,12 @@ impl ValidatedToolCall {
             Self::WorkspaceRead { path } => format!("workspace.read({path})"),
             Self::WorkspaceWrite { path, content } => {
                 format!("workspace.write({path}, bytes={})", content.len())
+            }
+            Self::SkillReadReference { skill, reference } => {
+                format!("skill.read_reference({skill}/{reference})")
+            }
+            Self::RecipeRun { skill, recipe, .. } => {
+                format!("recipe.run({skill}/{recipe})")
             }
             Self::TaskComplete { summary } => {
                 format!("task.complete(summary_bytes={})", summary.len())
@@ -112,6 +130,22 @@ struct WorkspaceReadArgs {
 struct WorkspaceWriteArgs {
     path: String,
     content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillReadReferenceArgs {
+    skill: String,
+    reference: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipeRunArgs {
+    skill: String,
+    recipe: String,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -190,6 +224,33 @@ pub fn catalog_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
+            "skill.read_reference",
+            "Read a reference note from a selected skill's references/ directory on demand.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["skill", "reference"],
+                "properties": {
+                    "skill": { "type": "string", "maxLength": 64 },
+                    "reference": { "type": "string", "maxLength": 128 }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            "recipe.run",
+            "Run a deterministic v1 JSON recipe from a selected skill's recipes/ directory under tool policy.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["skill", "recipe"],
+                "properties": {
+                    "skill": { "type": "string", "maxLength": 64 },
+                    "recipe": { "type": "string", "maxLength": 128 },
+                    "url": { "type": "string", "maxLength": MAX_URL_BYTES }
+                }
+            }),
+        ),
+        ToolDefinition::function(
             "task.complete",
             "Signal that the task is complete and provide a concise summary for verification.",
             json!({
@@ -243,6 +304,32 @@ pub fn validate_tool_call(raw: &RawToolCall) -> Result<ValidatedToolCall> {
             Ok(ValidatedToolCall::WorkspaceWrite {
                 path: args.path,
                 content: args.content,
+            })
+        }
+        "skill.read_reference" => {
+            let args: SkillReadReferenceArgs = parse_args(name, &raw.function.arguments)?;
+            validate_relative_path(&args.skill, true)?;
+            validate_relative_path(&args.reference, true)?;
+            Ok(ValidatedToolCall::SkillReadReference {
+                skill: args.skill,
+                reference: args.reference,
+            })
+        }
+        "recipe.run" => {
+            let args: RecipeRunArgs = parse_args(name, &raw.function.arguments)?;
+            validate_relative_path(&args.skill, true)?;
+            validate_relative_path(&args.recipe, true)?;
+            if !args.recipe.ends_with(".json") {
+                bail!("recipe.run requires a .json recipe filename");
+            }
+            let url = match args.url {
+                Some(raw_url) => Some(validate_http_url(&raw_url)?),
+                None => None,
+            };
+            Ok(ValidatedToolCall::RecipeRun {
+                skill: args.skill,
+                recipe: args.recipe,
+                url,
             })
         }
         "task.complete" => {

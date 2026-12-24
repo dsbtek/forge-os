@@ -1,0 +1,37 @@
+{
+  "format_version": 1,
+  "id": "firefox.open-url",
+  "version": "1.0.0",
+  "name": "Open URL in Firefox",
+  "description": "Open a user-provided HTTP(S) URL in a new Firefox window and verify the address bar.",
+  "domain": "browser",
+  "tags": ["firefox", "browser", "navigate", "url"],
+  "platforms": ["linux"],
+  "applications": ["firefox"],
+  "preconditions": [
+    "The user supplied an explicit HTTP(S) URL."
+  ],
+  "capabilities": ["browser.navigate", "ui.observe"],
+  "steps": [
+    {
+      "id": "navigate-url",
+      "operation": "browser.navigate",
+      "parameters": {
+        "url_ref": "task.url"
+      },
+      "max_retries": 0
+    }
+  ],
+  "verification": [
+    {
+      "id": "address-bar-matches",
+      "condition": "url_exact_matches",
+      "parameters": {
+        "url_ref": "task.url"
+      }
+    }
+  ],
+  "limitations": [
+    "Verifies the address-bar destination, not page-load completion or site content."
+  ]
+}

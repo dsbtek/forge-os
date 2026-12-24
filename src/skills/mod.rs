@@ -4,6 +4,7 @@ pub mod registry;
 pub mod retriever;
 pub mod runner;
 mod teaching;
+pub mod v2;
 
 pub use catalog::catalog;
 pub use manifest::{load_manifest_from_file, validate_manifest_file};
