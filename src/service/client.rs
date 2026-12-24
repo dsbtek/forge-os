@@ -127,12 +127,16 @@ mod tests {
 
     fn temp_service_paths() -> (PathBuf, PathBuf, PathBuf) {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let root = std::env::temp_dir().join(format!(
-            "forgeos-svc-test-{}-{}",
+            "forgeos-svc-test-{}-{nanos}-{}",
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let sock = root.join("forgeos").join("service.sock");
         let tok = root.join("forgeos").join("service.token");
         (root, sock, tok)

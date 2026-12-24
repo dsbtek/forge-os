@@ -39,8 +39,8 @@ use crate::{
 
 use super::protocol::{
     constant_time_eq, parse_request_line, write_fresh_auth_token, ApprovalAction, IpcRequest,
-    IpcRequestKind, IpcResponse, TaskApprovePayload, TaskCancelPayload, TaskStatusPayload,
-    TaskSubmitPayload, IPC_PROTOCOL_VERSION, MAX_IPC_MESSAGE_BYTES,
+    IpcRequestKind, IpcResponse, MemorySearchPayload, TaskApprovePayload, TaskCancelPayload,
+    TaskStatusPayload, TaskSubmitPayload, IPC_PROTOCOL_VERSION, MAX_IPC_MESSAGE_BYTES,
 };
 
 const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -304,6 +304,21 @@ impl ServiceState {
                     })
                     .collect();
                 IpcResponse::ok(req.request_id, json!({ "skills": rows }))
+            }
+            IpcRequestKind::MemorySearch => {
+                let payload: MemorySearchPayload = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return IpcResponse::err(
+                            req.request_id,
+                            format!("Invalid memory.search payload: {err}"),
+                        );
+                    }
+                };
+                match crate::memory::search_records(&payload.query, payload.limit.unwrap_or(10)) {
+                    Ok(records) => IpcResponse::ok(req.request_id, json!({ "records": records })),
+                    Err(err) => IpcResponse::err(req.request_id, err.to_string()),
+                }
             }
             IpcRequestKind::ServiceShutdown => {
                 // Cancel any active tasks gracefully.

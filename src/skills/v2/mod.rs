@@ -1,3 +1,4 @@
+pub mod authoring;
 pub mod format;
 pub mod library;
 

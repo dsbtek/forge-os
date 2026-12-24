@@ -29,6 +29,8 @@ pub enum IpcRequestKind {
     TaskApprove,
     #[serde(rename = "skill.list")]
     SkillList,
+    #[serde(rename = "memory.search")]
+    MemorySearch,
     #[serde(rename = "service.shutdown")]
     ServiceShutdown,
 }
@@ -120,6 +122,14 @@ pub enum ApprovalAction {
     Approve,
     Deny,
     Cancel,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySearchPayload {
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

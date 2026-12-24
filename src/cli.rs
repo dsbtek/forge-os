@@ -14,6 +14,7 @@ use std::{
 use crate::{
     agent::{
         audit::{append_audit_entries, AuditDecision},
+        eval::run_evaluation_suite,
         loop_engine::{
             run_agent_loop, ToolExecutionOutput, ToolExecutor, ToolPolicyGate, UserClarifier,
         },
@@ -22,14 +23,15 @@ use crate::{
         verifier::RuntimeTaskVerifier,
     },
     config::{
-        Cli, Command, DraftsCommand, HistoryCommand, McpCommand, PolicyCommand, ServiceCommand,
-        Settings, SkillsV2Command, VoiceCommand,
+        Cli, Command, DraftsCommand, HistoryCommand, McpCommand, MemoryCommand, PolicyCommand,
+        ServiceCommand, Settings, SkillsV2Command, VoiceCommand,
     },
     desktop::{
         self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent, SnapshotRegistry,
     },
     history::{self, SkillRunOutcome},
     mcp,
+    memory::{self, MemoryKind},
     model::{
         provider::BoxFuture, EgressClass, EgressPolicy, ModelClient, OpenAiCompatibleProvider,
     },
@@ -47,6 +49,10 @@ use crate::{
     skills::{
         self, catalog,
         v2::{
+            authoring::{
+                default_drafts_dir, default_user_skills_dir, draft_skill_from_report,
+                list_skill_drafts_at, promote_skill_draft_at, save_skill_draft_at,
+            },
             check_skill_capabilities, discover_skill_packages, load_skill_body, load_skill_package,
             read_skill_reference, resolve_skill_recipe_path, retrieve_skills_v2, SkillV2Package,
         },
@@ -599,6 +605,53 @@ pub async fn run() -> Result<()> {
                 })?
             );
         }
+        Command::Memory { action } => match action {
+            MemoryCommand::List { kind } => {
+                let records = memory::list_records(kind)?;
+                println!("{}", serde_json::to_string_pretty(&records)?);
+            }
+            MemoryCommand::Search { query, limit } => {
+                let records = memory::search_records(&query, limit)?;
+                println!("{}", serde_json::to_string_pretty(&records)?);
+            }
+            MemoryCommand::Show { id } => match memory::get_record(&id)? {
+                Some(rec) => println!("{}", serde_json::to_string_pretty(&rec)?),
+                None => anyhow::bail!("No memory record found with id '{id}'"),
+            },
+            MemoryCommand::Add {
+                content,
+                kind,
+                scope,
+                retention_days,
+            } => {
+                let rec = memory::add_record(
+                    kind,
+                    &scope,
+                    "user_cli",
+                    &content,
+                    retention_days,
+                    None,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&rec)?);
+            }
+            MemoryCommand::Forget { id } => {
+                if memory::forget_record(&id)? {
+                    println!("Deleted memory record '{id}'.");
+                } else {
+                    anyhow::bail!("No memory record found with id '{id}'");
+                }
+            }
+            MemoryCommand::Stats => {
+                println!("{}", serde_json::to_string_pretty(&memory::stats()?)?);
+            }
+        },
+        Command::Eval => {
+            let report = run_evaluation_suite().await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.all_passed() {
+                anyhow::bail!("Evaluation suite reported failures or safety regressions");
+            }
+        }
         Command::Service { action } => match action {
             ServiceCommand::Serve => {
                 let config = ServiceConfig {
@@ -752,6 +805,35 @@ pub async fn run() -> Result<()> {
                 let summaries: Vec<_> = retrieved.iter().map(|s| s.summary()).collect();
                 println!("{}", serde_json::to_string_pretty(&summaries)?);
             }
+            SkillsV2Command::DraftList => {
+                let drafts = list_skill_drafts_at(&default_drafts_dir()?)?;
+                let rows: Vec<_> = drafts
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "name": p.metadata.name,
+                            "version": p.metadata.version,
+                            "description": p.metadata.description,
+                            "capabilities": p.metadata.capabilities,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            }
+            SkillsV2Command::Promote { name } => {
+                let eval = run_evaluation_suite().await?;
+                if !eval.all_passed() {
+                    anyhow::bail!(
+                        "Refusing to promote draft '{name}': evaluation suite did not pass"
+                    );
+                }
+                let promoted =
+                    promote_skill_draft_at(&default_drafts_dir()?, &default_user_skills_dir()?, &name)?;
+                println!(
+                    "Promoted skill {}@{} to local active library (previous version archived if present).",
+                    promoted.metadata.name, promoted.metadata.version
+                );
+            }
         },
         Command::Agent {
             task,
@@ -759,6 +841,7 @@ pub async fn run() -> Result<()> {
             max_seconds,
             max_tokens,
             cloud_opt_in,
+            save_draft,
         } => {
             if task.trim().is_empty() {
                 anyhow::bail!("Task must not be empty");
@@ -865,6 +948,37 @@ pub async fn run() -> Result<()> {
 
             if let Err(err) = append_audit_entries(&report.audit_entries) {
                 eprintln!("Warning: could not persist audit entries: {err}");
+            }
+            // Record sanitized episodic memory (never stores raw task text or UI content).
+            let episodic_summary = format!(
+                "Agent run {} ended '{}' in {} step(s), {} replan(s), {} skill(s), {} verification check(s).",
+                report.task_id,
+                report.final_state.as_str(),
+                report.steps_executed,
+                report.replan_count,
+                report.selected_skills.len(),
+                report.verification_evidence.len(),
+            );
+            let _ = memory::add_record(
+                MemoryKind::Episodic,
+                "user",
+                "agent_loop",
+                &episodic_summary,
+                Some(30),
+                Some(report.task_id.clone()),
+            );
+            if let Some(draft_name) = save_draft {
+                match draft_skill_from_report(
+                    &report,
+                    &draft_name,
+                    "Locally drafted skill from a verified ForgeOS agent run.",
+                    "2026-12-24",
+                )
+                .and_then(|md| save_skill_draft_at(&default_drafts_dir()?, &draft_name, &md))
+                {
+                    Ok(dir) => eprintln!("Saved reviewable skill draft to {}", dir.display()),
+                    Err(err) => eprintln!("Could not save skill draft '{draft_name}': {err}"),
+                }
             }
             println!("{}", serde_json::to_string_pretty(&report)?);
         }

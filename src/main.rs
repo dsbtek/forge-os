@@ -4,6 +4,7 @@ mod config;
 mod desktop;
 mod history;
 mod mcp;
+mod memory;
 mod model;
 mod planning;
 mod policy;

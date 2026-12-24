@@ -137,6 +137,13 @@ pub enum Command {
         #[command(subcommand)]
         action: SkillsV2Command,
     },
+    /// Inspect, search, add, or delete local memory records (episodic, semantic, learning evidence)
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCommand,
+    },
+    /// Run the repeatable Phase 6 safety and reliability evaluation suite
+    Eval,
     /// Manage or talk to the Phase 5 background service over authenticated local IPC
     Service {
         #[command(subcommand)]
@@ -158,7 +165,49 @@ pub enum Command {
         /// Explicitly opt in to sending task text to a non-loopback cloud model endpoint
         #[arg(long, default_value_t = false)]
         cloud_opt_in: bool,
+        /// Optional skill name to save a reviewable SKILL.md draft if the run ends Verified
+        #[arg(long)]
+        save_draft: Option<String>,
     },
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum MemoryCommand {
+    /// List stored local memory records
+    List {
+        #[arg(long, value_enum)]
+        kind: Option<crate::memory::MemoryKind>,
+    },
+    /// Search stored local memory records by keyword
+    Search {
+        /// Search query
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Show one memory record by ID
+    Show {
+        /// Memory record ID (e.g. mem-1)
+        id: String,
+    },
+    /// Add a user-approved semantic fact or learning evidence record
+    Add {
+        /// Sanitized memory content (never store secrets)
+        content: String,
+        #[arg(long, value_enum, default_value_t = crate::memory::MemoryKind::Semantic)]
+        kind: crate::memory::MemoryKind,
+        #[arg(long, default_value = "user")]
+        scope: String,
+        #[arg(long)]
+        retention_days: Option<u32>,
+    },
+    /// Delete a local memory record by ID
+    Forget {
+        /// Memory record ID to delete
+        id: String,
+    },
+    /// Show memory counts by domain
+    Stats,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -219,6 +268,13 @@ pub enum SkillsV2Command {
     Retrieve {
         /// Natural-language task description
         task: String,
+    },
+    /// List local SKILL.md drafts created from verified runs
+    DraftList,
+    /// Promote a reviewed local SKILL.md draft after running the evaluation gate
+    Promote {
+        /// Draft skill name inside skill-drafts-v2/
+        name: String,
     },
 }
 
