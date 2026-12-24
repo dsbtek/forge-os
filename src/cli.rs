@@ -14,9 +14,12 @@ use std::{
 use crate::{
     agent::{
         audit::{append_audit_entries, AuditDecision},
-        loop_engine::{run_agent_loop, ToolExecutionOutput, ToolExecutor, ToolPolicyGate},
+        loop_engine::{
+            run_agent_loop, ToolExecutionOutput, ToolExecutor, ToolPolicyGate, UserClarifier,
+        },
         state::LoopBudget,
         validator::{RiskLevel, ValidatedToolCall},
+        verifier::RuntimeTaskVerifier,
     },
     config::{
         Cli, Command, DraftsCommand, HistoryCommand, McpCommand, PolicyCommand, Settings,
@@ -742,8 +745,19 @@ pub async fn run() -> Result<()> {
                 max_wall_clock: Duration::from_secs(max_seconds.max(1)),
                 max_total_tokens: max_tokens.max(1),
                 max_invalid_tool_calls: 3,
+                max_replans: 2,
+                max_consecutive_errors: 2,
             };
 
+            let allow_ui_observation = policy
+                .iter()
+                .find(|(id, _)| *id == ToolId::UiObserve)
+                .map(|(_, mode)| *mode != ToolApprovalMode::Disabled)
+                .unwrap_or(false);
+            let verifier = RuntimeTaskVerifier {
+                allow_ui_observation,
+            };
+            let mut clarifier = CliUserClarifier;
             let mut policy_gate = CliPolicyGate;
             let mut executor = CliToolExecutor::new(selected_packages);
             let report = run_agent_loop(
@@ -754,6 +768,8 @@ pub async fn run() -> Result<()> {
                 &provider,
                 &mut policy_gate,
                 &mut executor,
+                &verifier,
+                &mut clarifier,
                 budget,
                 cancelled,
             )
@@ -1027,6 +1043,11 @@ impl ToolExecutor for CliToolExecutor {
                         egress_class: None,
                     })
                 }
+                ValidatedToolCall::TaskAskUser { question, .. } => Ok(ToolExecutionOutput {
+                    summary: question.clone(),
+                    verified: false,
+                    egress_class: None,
+                }),
                 ValidatedToolCall::TaskComplete { summary } => Ok(ToolExecutionOutput {
                     summary: summary.clone(),
                     verified: false,
@@ -1034,6 +1055,24 @@ impl ToolExecutor for CliToolExecutor {
                 }),
             }
         })
+    }
+}
+
+struct CliUserClarifier;
+
+impl UserClarifier for CliUserClarifier {
+    fn ask(&mut self, question: &str, reason: &str) -> Result<Option<String>> {
+        eprintln!("\nForgeOS paused ({reason}): {question}");
+        eprint!("Your reply (leave blank to pause/stop): ");
+        io::stderr().flush()?;
+        let mut response = String::new();
+        io::stdin().read_line(&mut response)?;
+        let trimmed = response.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_owned()))
+        }
     }
 }
 

@@ -14,6 +14,7 @@ const MAX_PATH_BYTES: usize = 256;
 const MAX_WORKSPACE_CONTENT_BYTES: usize = 64 * 1024;
 const MAX_UI_TEXT_BYTES: usize = 4096;
 const MAX_SELECT_OPTION_BYTES: usize = 256;
+const MAX_QUESTION_BYTES: usize = 512;
 const MAX_SUMMARY_BYTES: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -67,6 +68,10 @@ pub enum ValidatedToolCall {
         recipe: String,
         url: Option<String>,
     },
+    TaskAskUser {
+        question: String,
+        reason: String,
+    },
     TaskComplete { summary: String },
 }
 
@@ -89,6 +94,7 @@ impl ValidatedToolCall {
             Self::WorkspaceWrite { .. } => "workspace.write",
             Self::SkillReadReference { .. } => "skill.read_reference",
             Self::RecipeRun { .. } => "recipe.run",
+            Self::TaskAskUser { .. } => "task.ask_user",
             Self::TaskComplete { .. } => "task.complete",
         }
     }
@@ -106,9 +112,10 @@ impl ValidatedToolCall {
             Self::BrowserNavigate { .. } => Some(ToolId::BrowserNavigate),
             Self::WorkspaceRead { .. } => Some(ToolId::WorkspaceRead),
             Self::WorkspaceWrite { .. } => Some(ToolId::WorkspaceWrite),
-            Self::SkillReadReference { .. } | Self::RecipeRun { .. } | Self::TaskComplete { .. } => {
-                None
-            }
+            Self::SkillReadReference { .. }
+            | Self::RecipeRun { .. }
+            | Self::TaskAskUser { .. }
+            | Self::TaskComplete { .. } => None,
         }
     }
 
@@ -121,6 +128,7 @@ impl ValidatedToolCall {
             | Self::UiFocus { .. }
             | Self::WorkspaceRead { .. }
             | Self::SkillReadReference { .. }
+            | Self::TaskAskUser { .. }
             | Self::TaskComplete { .. } => RiskLevel::Low,
             Self::AppLaunch { .. }
             | Self::UiClick { .. }
@@ -182,6 +190,9 @@ impl ValidatedToolCall {
             }
             Self::RecipeRun { skill, recipe, .. } => {
                 format!("recipe.run({skill}/{recipe})")
+            }
+            Self::TaskAskUser { question, .. } => {
+                format!("task.ask_user(question_bytes={})", question.len())
             }
             Self::TaskComplete { summary } => {
                 format!("task.complete(summary_bytes={})", summary.len())
@@ -267,6 +278,13 @@ struct RecipeRunArgs {
     recipe: String,
     #[serde(default)]
     url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskAskUserArgs {
+    question: String,
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -495,6 +513,19 @@ pub fn catalog_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
+            "task.ask_user",
+            "Pause and ask the user for clarification or guidance when the UI diverges from expectations.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["question", "reason"],
+                "properties": {
+                    "question": { "type": "string", "maxLength": MAX_QUESTION_BYTES },
+                    "reason": { "type": "string", "maxLength": MAX_QUESTION_BYTES }
+                }
+            }),
+        ),
+        ToolDefinition::function(
             "task.complete",
             "Signal that the task is complete and provide a concise summary for verification.",
             json!({
@@ -655,6 +686,18 @@ pub fn validate_tool_call(raw: &RawToolCall) -> Result<ValidatedToolCall> {
                 recipe: args.recipe,
                 url,
             })
+        }
+        "task.ask_user" => {
+            let args: TaskAskUserArgs = parse_args(name, &raw.function.arguments)?;
+            let question = args.question.trim().to_owned();
+            let reason = args.reason.trim().to_owned();
+            if question.is_empty() || question.len() > MAX_QUESTION_BYTES {
+                bail!("task.ask_user question must be between 1 and {MAX_QUESTION_BYTES} bytes");
+            }
+            if reason.is_empty() || reason.len() > MAX_QUESTION_BYTES {
+                bail!("task.ask_user reason must be between 1 and {MAX_QUESTION_BYTES} bytes");
+            }
+            Ok(ValidatedToolCall::TaskAskUser { question, reason })
         }
         "task.complete" => {
             let args: TaskCompleteArgs = parse_args(name, &raw.function.arguments)?;
