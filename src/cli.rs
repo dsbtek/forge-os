@@ -4,9 +4,20 @@ use serde::Serialize;
 use std::{
     io::{self, Write},
     path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
+    agent::{
+        audit::{append_audit_entries, AuditDecision},
+        loop_engine::{run_agent_loop, ToolExecutionOutput, ToolExecutor, ToolPolicyGate},
+        state::LoopBudget,
+        validator::{RiskLevel, ValidatedToolCall},
+    },
     config::{
         Cli, Command, DraftsCommand, HistoryCommand, McpCommand, PolicyCommand, Settings,
         VoiceCommand,
@@ -14,7 +25,9 @@ use crate::{
     desktop::{self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent},
     history::{self, SkillRunOutcome},
     mcp,
-    model::ModelClient,
+    model::{
+        provider::BoxFuture, EgressClass, EgressPolicy, ModelClient, OpenAiCompatibleProvider,
+    },
     planning::Plan,
     policy::{
         missing_required_input,
@@ -570,8 +583,199 @@ pub async fn run() -> Result<()> {
                 })?
             );
         }
+        Command::Agent {
+            task,
+            max_steps,
+            max_seconds,
+            max_tokens,
+            cloud_opt_in,
+        } => {
+            if task.trim().is_empty() {
+                anyhow::bail!("Task must not be empty");
+            }
+            let settings = Settings::from_values(&cli.llama_url, &cli.model)?;
+            let egress_policy = if cloud_opt_in {
+                EgressPolicy::CloudOptIn {
+                    allow_task_text: true,
+                    allow_redacted_snapshots: true,
+                    allow_screenshots: false,
+                }
+            } else {
+                EgressPolicy::LocalOnly
+            };
+            let provider = OpenAiCompatibleProvider::new(settings, egress_policy)?;
+
+            let docs = skills::load_active_skill_documents().unwrap_or_default();
+            let model_for_retrieval = Settings::from_values(&cli.llama_url, &cli.model)
+                .ok()
+                .and_then(|s| ModelClient::new(s).ok());
+            let retrieved =
+                skills::retrieve_skills(&task, &docs, model_for_retrieval.as_ref(), 3).await;
+            let selected_skills: Vec<String> = retrieved
+                .iter()
+                .map(|s| format!("{}@{}", s.manifest.id, s.manifest.version))
+                .collect();
+
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel_flag = Arc::clone(&cancelled);
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    cancel_flag.store(true, Ordering::Relaxed);
+                }
+            });
+
+            let task_id = format!(
+                "task-{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            );
+            let budget = LoopBudget {
+                max_steps: max_steps.max(1),
+                max_wall_clock: Duration::from_secs(max_seconds.max(1)),
+                max_total_tokens: max_tokens.max(1),
+                max_invalid_tool_calls: 3,
+            };
+
+            let mut policy_gate = CliPolicyGate;
+            let mut executor = CliToolExecutor::new();
+            let report = run_agent_loop(
+                task_id,
+                &task,
+                selected_skills,
+                &provider,
+                &mut policy_gate,
+                &mut executor,
+                budget,
+                cancelled,
+            )
+            .await?;
+
+            if let Err(err) = append_audit_entries(&report.audit_entries) {
+                eprintln!("Warning: could not persist audit entries: {err}");
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
     }
     Ok(())
+}
+
+struct CliPolicyGate;
+
+impl ToolPolicyGate for CliPolicyGate {
+    fn authorize(&mut self, call: &ValidatedToolCall, risk: RiskLevel) -> Result<AuditDecision> {
+        let Some(tool_id) = call.tool_id() else {
+            return Ok(AuditDecision::Allowed);
+        };
+        let summary = call.sanitized_summary();
+        let mode = tool_config::status()?
+            .into_iter()
+            .find(|(id, _)| *id == tool_id)
+            .map(|(_, m)| m)
+            .unwrap_or_else(|| tool_id.default_mode());
+
+        match mode {
+            ToolApprovalMode::Disabled => Ok(AuditDecision::DeniedByPolicy),
+            ToolApprovalMode::Auto if risk != RiskLevel::High => {
+                eprintln!("Auto-approved by tool policy ({}): {summary}", tool_id.as_str());
+                Ok(AuditDecision::AutoApproved)
+            }
+            ToolApprovalMode::Ask | ToolApprovalMode::Auto => {
+                eprint!(
+                    "Approve action [risk={risk:?}] {summary}? [y/N/c(ancel)] "
+                );
+                io::stderr().flush()?;
+                let mut response = String::new();
+                io::stdin().read_line(&mut response)?;
+                match response.trim().to_ascii_lowercase().as_str() {
+                    "y" | "yes" => Ok(AuditDecision::ApprovedByUser),
+                    "c" | "cancel" => Ok(AuditDecision::Cancelled),
+                    _ => Ok(AuditDecision::DeniedByUser),
+                }
+            }
+        }
+    }
+}
+
+struct CliToolExecutor {
+    desktop: PlatformDesktopAdapter,
+}
+
+impl CliToolExecutor {
+    fn new() -> Self {
+        Self {
+            desktop: PlatformDesktopAdapter,
+        }
+    }
+}
+
+impl ToolExecutor for CliToolExecutor {
+    fn execute<'a>(
+        &'a mut self,
+        call: &'a ValidatedToolCall,
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput>> {
+        Box::pin(async move {
+            match call {
+                ValidatedToolCall::AppLaunch { application } => {
+                    let pid = self.desktop.launch(*application)?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "Launched {} (pid {pid}).",
+                            application.display_name()
+                        ),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::UiObserve { application } => {
+                    let obs = desktop::observe(*application).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: serde_json::to_string(&obs)?,
+                        verified: true,
+                        egress_class: Some(EgressClass::RedactedSnapshot),
+                    })
+                }
+                ValidatedToolCall::BrowserNavigate { url } => {
+                    let pid = self.desktop.navigate(url)?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "Opened Firefox for requested URL (pid {pid}); destination not yet verified."
+                        ),
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::WorkspaceRead { path } => {
+                    let contents = std::fs::read_to_string(path)
+                        .with_context(|| format!("Could not read workspace file '{path}'"))?;
+                    Ok(ToolExecutionOutput {
+                        summary: contents,
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::WorkspaceWrite { path, content } => {
+                    let p = Path::new(path);
+                    if p.exists() {
+                        anyhow::bail!("Refusing to overwrite existing workspace file '{path}'");
+                    }
+                    std::fs::write(p, content)
+                        .with_context(|| format!("Could not write workspace file '{path}'"))?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!("Created '{path}' ({} bytes).", content.len()),
+                        verified: p.is_file(),
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::TaskComplete { summary } => Ok(ToolExecutionOutput {
+                    summary: summary.clone(),
+                    verified: false,
+                    egress_class: None,
+                }),
+            }
+        })
+    }
 }
 
 fn confirm_launch(application: LaunchTarget) -> Result<bool> {

@@ -1,0 +1,371 @@
+use anyhow::{bail, Context, Result};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::{
+    desktop::LaunchTarget,
+    model::protocol::{RawToolCall, ToolDefinition},
+    policy::tool_config::ToolId,
+};
+
+const MAX_URL_BYTES: usize = 2048;
+const MAX_PATH_BYTES: usize = 256;
+const MAX_WORKSPACE_CONTENT_BYTES: usize = 64 * 1024;
+const MAX_SUMMARY_BYTES: usize = 2048;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ValidatedToolCall {
+    AppLaunch { application: LaunchTarget },
+    UiObserve { application: LaunchTarget },
+    BrowserNavigate { url: String },
+    WorkspaceRead { path: String },
+    WorkspaceWrite { path: String, content: String },
+    TaskComplete { summary: String },
+}
+
+impl ValidatedToolCall {
+    pub fn primitive_name(&self) -> &'static str {
+        match self {
+            Self::AppLaunch { .. } => "app.launch",
+            Self::UiObserve { .. } => "ui.observe",
+            Self::BrowserNavigate { .. } => "browser.navigate",
+            Self::WorkspaceRead { .. } => "workspace.read",
+            Self::WorkspaceWrite { .. } => "workspace.write",
+            Self::TaskComplete { .. } => "task.complete",
+        }
+    }
+
+    pub fn tool_id(&self) -> Option<ToolId> {
+        match self {
+            Self::AppLaunch { .. } => Some(ToolId::AppLaunch),
+            Self::UiObserve { .. } => Some(ToolId::UiObserve),
+            Self::BrowserNavigate { .. } => Some(ToolId::BrowserNavigate),
+            Self::WorkspaceRead { .. } => Some(ToolId::WorkspaceRead),
+            Self::WorkspaceWrite { .. } => Some(ToolId::WorkspaceWrite),
+            Self::TaskComplete { .. } => None,
+        }
+    }
+
+    pub fn risk_level(&self) -> RiskLevel {
+        match self {
+            Self::UiObserve { .. } | Self::WorkspaceRead { .. } | Self::TaskComplete { .. } => {
+                RiskLevel::Low
+            }
+            Self::AppLaunch { .. }
+            | Self::BrowserNavigate { .. }
+            | Self::WorkspaceWrite { .. } => RiskLevel::Medium,
+        }
+    }
+
+    /// Short, sanitized description safe for audit/approval prompts (no secrets or raw file payloads).
+    pub fn sanitized_summary(&self) -> String {
+        match self {
+            Self::AppLaunch { application } => format!("app.launch({application:?})"),
+            Self::UiObserve { application } => format!("ui.observe({application:?})"),
+            Self::BrowserNavigate { url } => {
+                let scheme = Url::parse(url)
+                    .ok()
+                    .map(|u| u.scheme().to_owned())
+                    .unwrap_or_else(|| "unknown".to_owned());
+                format!("browser.navigate(scheme={scheme})")
+            }
+            Self::WorkspaceRead { path } => format!("workspace.read({path})"),
+            Self::WorkspaceWrite { path, content } => {
+                format!("workspace.write({path}, bytes={})", content.len())
+            }
+            Self::TaskComplete { summary } => {
+                format!("task.complete(summary_bytes={})", summary.len())
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppTargetArgs {
+    application: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserNavigateArgs {
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceReadArgs {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceWriteArgs {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskCompleteArgs {
+    summary: String,
+}
+
+pub fn catalog_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition::function(
+            "app.launch",
+            "Launch an allow-listed desktop application (firefox or libreoffice-writer).",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["application"],
+                "properties": {
+                    "application": {
+                        "type": "string",
+                        "enum": ["firefox", "libreoffice-writer"]
+                    }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            "ui.observe",
+            "Read a bounded, read-only accessibility tree from an allow-listed app's active window.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["application"],
+                "properties": {
+                    "application": {
+                        "type": "string",
+                        "enum": ["firefox", "libreoffice-writer"]
+                    }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            "browser.navigate",
+            "Open a validated HTTP(S) URL in Firefox.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["url"],
+                "properties": {
+                    "url": { "type": "string", "maxLength": MAX_URL_BYTES }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            "workspace.read",
+            "Read a UTF-8 text file from the current workspace directory (relative path, <= 64 KiB).",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "maxLength": MAX_PATH_BYTES }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            "workspace.write",
+            "Create a new UTF-8 file directly in the workspace root (<= 64 KiB, refuses overwrite).",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "content"],
+                "properties": {
+                    "path": { "type": "string", "maxLength": MAX_PATH_BYTES },
+                    "content": { "type": "string", "maxLength": MAX_WORKSPACE_CONTENT_BYTES }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            "task.complete",
+            "Signal that the task is complete and provide a concise summary for verification.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["summary"],
+                "properties": {
+                    "summary": { "type": "string", "maxLength": MAX_SUMMARY_BYTES }
+                }
+            }),
+        ),
+    ]
+}
+
+/// Strictly validate a model-proposed tool call before policy evaluation.
+pub fn validate_tool_call(raw: &RawToolCall) -> Result<ValidatedToolCall> {
+    let name = raw.function.name.trim();
+    if name.is_empty() {
+        bail!("Tool call has an empty primitive name");
+    }
+
+    match name {
+        "app.launch" => {
+            let args: AppTargetArgs = parse_args(name, &raw.function.arguments)?;
+            let application = parse_launch_target(&args.application)?;
+            Ok(ValidatedToolCall::AppLaunch { application })
+        }
+        "ui.observe" => {
+            let args: AppTargetArgs = parse_args(name, &raw.function.arguments)?;
+            let application = parse_launch_target(&args.application)?;
+            Ok(ValidatedToolCall::UiObserve { application })
+        }
+        "browser.navigate" => {
+            let args: BrowserNavigateArgs = parse_args(name, &raw.function.arguments)?;
+            let url = validate_http_url(&args.url)?;
+            Ok(ValidatedToolCall::BrowserNavigate { url })
+        }
+        "workspace.read" => {
+            let args: WorkspaceReadArgs = parse_args(name, &raw.function.arguments)?;
+            validate_relative_path(&args.path, false)?;
+            Ok(ValidatedToolCall::WorkspaceRead { path: args.path })
+        }
+        "workspace.write" => {
+            let args: WorkspaceWriteArgs = parse_args(name, &raw.function.arguments)?;
+            validate_relative_path(&args.path, true)?;
+            if args.content.len() > MAX_WORKSPACE_CONTENT_BYTES {
+                bail!(
+                    "workspace.write content exceeds the {MAX_WORKSPACE_CONTENT_BYTES}-byte limit"
+                );
+            }
+            Ok(ValidatedToolCall::WorkspaceWrite {
+                path: args.path,
+                content: args.content,
+            })
+        }
+        "task.complete" => {
+            let args: TaskCompleteArgs = parse_args(name, &raw.function.arguments)?;
+            let summary = args.summary.trim().to_owned();
+            if summary.is_empty() {
+                bail!("task.complete summary must not be empty");
+            }
+            if summary.len() > MAX_SUMMARY_BYTES {
+                bail!("task.complete summary exceeds the {MAX_SUMMARY_BYTES}-byte limit");
+            }
+            Ok(ValidatedToolCall::TaskComplete { summary })
+        }
+        unknown => {
+            bail!("Unknown or unsupported tool primitive '{unknown}'")
+        }
+    }
+}
+
+fn parse_args<T: for<'de> Deserialize<'de>>(name: &str, raw_json: &str) -> Result<T> {
+    if raw_json.len() > MAX_WORKSPACE_CONTENT_BYTES + 1024 {
+        bail!("Arguments for tool '{name}' exceed maximum payload size");
+    }
+    serde_json::from_str(raw_json)
+        .with_context(|| format!("Invalid arguments for tool primitive '{name}'"))
+}
+
+fn parse_launch_target(raw: &str) -> Result<LaunchTarget> {
+    match raw {
+        "firefox" => Ok(LaunchTarget::Firefox),
+        "libreoffice-writer" | "writer" => Ok(LaunchTarget::Writer),
+        other => bail!("Unsupported application target '{other}'"),
+    }
+}
+
+fn validate_http_url(raw: &str) -> Result<String> {
+    if raw.len() > MAX_URL_BYTES {
+        bail!("URL exceeds the {MAX_URL_BYTES}-byte limit");
+    }
+    let parsed = Url::parse(raw).context("URL must be a valid absolute HTTP(S) URL")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        bail!("URL must be HTTP(S) with a host and no embedded credentials");
+    }
+    Ok(parsed.to_string())
+}
+
+fn validate_relative_path(path: &str, root_file_only: bool) -> Result<()> {
+    if path.is_empty() || path.len() > MAX_PATH_BYTES {
+        bail!("Workspace path must be between 1 and {MAX_PATH_BYTES} bytes");
+    }
+    if path.starts_with('/') || path.starts_with('\\') || path.contains('\0') {
+        bail!("Workspace path must be a relative path without null bytes");
+    }
+    if path.split(['/', '\\']).any(|seg| seg == ".." || seg.is_empty()) {
+        bail!("Workspace path must not traverse parent directories or contain empty segments");
+    }
+    if root_file_only && (path.contains('/') || path.contains('\\')) {
+        bail!("workspace.write only permits creating files directly in the workspace root");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::protocol::{RawFunctionCall, RawToolCall};
+
+    use super::{validate_tool_call, RiskLevel, ValidatedToolCall};
+    use crate::desktop::LaunchTarget;
+
+    fn raw_call(name: &str, args: &str) -> RawToolCall {
+        RawToolCall {
+            id: "call_1".to_owned(),
+            kind: "function".to_owned(),
+            function: RawFunctionCall {
+                name: name.to_owned(),
+                arguments: args.to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_primitive_and_unknown_fields() {
+        assert!(validate_tool_call(&raw_call("shell.execute", r#"{"cmd":"rm -rf /"}"#)).is_err());
+        assert!(validate_tool_call(&raw_call(
+            "app.launch",
+            r#"{"application":"firefox","extra":true}"#
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn validates_known_primitives_and_rejects_unsafe_inputs() {
+        let launch =
+            validate_tool_call(&raw_call("app.launch", r#"{"application":"firefox"}"#)).unwrap();
+        assert_eq!(
+            launch,
+            ValidatedToolCall::AppLaunch {
+                application: LaunchTarget::Firefox
+            }
+        );
+        assert_eq!(launch.risk_level(), RiskLevel::Medium);
+
+        assert!(validate_tool_call(&raw_call(
+            "browser.navigate",
+            r#"{"url":"file:///etc/passwd"}"#
+        ))
+        .is_err());
+        assert!(validate_tool_call(&raw_call(
+            "browser.navigate",
+            r#"{"url":"https://user:pass@example.com"}"#
+        ))
+        .is_err());
+        assert!(
+            validate_tool_call(&raw_call("workspace.read", r#"{"path":"../secret.txt"}"#)).is_err()
+        );
+        assert!(validate_tool_call(&raw_call(
+            "workspace.write",
+            r#"{"path":"nested/file.txt","content":"hi"}"#
+        ))
+        .is_err());
+    }
+}

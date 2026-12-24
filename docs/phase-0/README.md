@@ -18,8 +18,10 @@ These are the initial support targets, not a claim that the current prototype al
 
 - [Platform scope](./platform-scope.md) — supported profile and initial application boundaries.
 - [Permission model](./permission-model.md) — grants, approvals, teaching, cancellation, and retention.
-- [Skill format](./skill-format.md) — workflow structure, capability mapping, and validation rules.
-- [Threat model](./threat-model.md) — threats, mitigations, and release-blocking conditions.
+- [Skill format (v1 recipes)](./skill-format.md) — deterministic workflow structure, capability mapping, and validation rules.
+- [Skill format v2 (`SKILL.md`)](./skill-format-v2.md) — instruction skill packages, frontmatter schema ([skill-v2-frontmatter.schema.json](./skill-v2-frontmatter.schema.json)), and progressive disclosure.
+- [Tool primitive catalog](./tool-primitive-catalog.md) — typed primitives, parameter bounds, risk classification (`low`/`medium`/`high`), and schema ([tool-primitive-catalog.schema.json](./tool-primitive-catalog.schema.json)).
+- [Threat model](./threat-model.md) — threats, mitigations, and release-blocking conditions (amended for model-chosen actions, skill injection, and cloud egress).
 
 ## Phase 0 acceptance checklist
 
@@ -27,6 +29,8 @@ These are the initial support targets, not a claim that the current prototype al
 - [x] Permission defaults and user controls specified.
 - [x] Version 1 skill manifest schema defined with a valid example.
 - [x] Threats mapped to mitigations and acceptance tests.
+- [x] Skill format v2 (`SKILL.md`) and tool-primitive catalog schemas specified.
+- [x] Risk classification (`low`/`medium`/`high`) and threat model amendments recorded.
 - [x] Roadmap updated to distinguish design specifications from later runtime implementation.
 
 ## Handoff to Phase 1

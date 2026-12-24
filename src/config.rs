@@ -132,6 +132,23 @@ pub enum Command {
         /// The computer task to plan
         task: String,
     },
+    /// Run the Phase 1 bounded, policy-gated tool-calling agent loop
+    Agent {
+        /// Natural-language task for the agent
+        task: String,
+        /// Maximum number of loop steps
+        #[arg(long, default_value_t = 12)]
+        max_steps: usize,
+        /// Maximum wall-clock duration in seconds
+        #[arg(long, default_value_t = 120)]
+        max_seconds: u64,
+        /// Maximum total model tokens
+        #[arg(long, default_value_t = 32_000)]
+        max_tokens: u64,
+        /// Explicitly opt in to sending task text to a non-loopback cloud model endpoint
+        #[arg(long, default_value_t = false)]
+        cloud_opt_in: bool,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]

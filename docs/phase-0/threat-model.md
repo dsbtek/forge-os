@@ -17,7 +17,8 @@
 2. **Untrusted application content → model and agent:** web pages and documents may contain malicious instructions.
 3. **Skill manifest → executor:** manifests may be malformed, outdated, or malicious.
 4. **Agent → desktop application:** actions may have effects beyond the visible interface.
-5. **Local data → optional future services:** no transfer is permitted in the initial profile.
+5. **Local data → cloud model providers or optional services:** no transfer is permitted without explicit user opt-in and an active egress policy.
+6. **Skill instructions (`SKILL.md`) → agent loop:** skill bodies are untrusted guidance, not policy or capability grants.
 
 ## Threats and controls
 
@@ -34,6 +35,9 @@
 | Application or accessibility API compromise | Malicious UI content or unexpected adapter responses influence execution | Validate adapter output; restrict adapters to typed operations; do not execute UI text as code or policy |
 | Local model endpoint exposure | Another process invokes or observes the local model service | Bind to loopback by default; do not expose credentials or private prompts to LAN endpoints without explicit configuration |
 | Malicious or tampered future update | Skill package changes after review | Defer remote installation; future packages require integrity/signature verification, compatibility checks, and rollback |
+| Model-chosen out-of-scope or runaway actions | Agent loop invokes an ungranted tool, invents parameters, or loops indefinitely | Validate every tool call against the strict primitive catalog before policy; enforce per-primitive `disabled`/`ask`/`auto` policy, risk-level confirmations, and step/time/token budgets |
+| Prompt injection via skills or memory | A malicious `SKILL.md` or recalled memory tries to disable checks or invoke extra tools | Separate skill text and memory from runtime policy; enforce declared capability ceilings as an intersection with user policy; never let skills alter verification or policy |
+| Cloud-model data egress | Private screenshots, documents, or raw UI trees are sent to a remote model unintentionally | Local `llama.cpp` is default; cloud providers require explicit opt-in and a per-provider egress policy (`allow_task_text`, `allow_redacted_snapshots`, `allow_screenshots`); fail closed when disallowed |
 
 ## Abuse and safety cases
 
@@ -57,6 +61,8 @@ Do not enable desktop actions until tests demonstrate:
 - A foreground-app mismatch, cancellation, timeout, or unexpected UI state stops further actions.
 - Logs and saved skills exclude raw screen content, credentials, and unapproved document/page content.
 - A failed verification cannot be reported as success.
+- Every model-proposed tool call is schema-validated against the primitive catalog before policy, and budgets/cancellation halt runaway loops.
+- Cloud model providers are blocked unless explicitly opted in and permitted by the configured egress policy.
 
 ## Residual risks
 

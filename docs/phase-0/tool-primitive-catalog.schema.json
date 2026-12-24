@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgeos.local/schemas/tool-primitive-catalog.schema.json",
+  "title": "ForgeOS Tool Primitive Catalog",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["catalog_version", "primitives"],
+  "properties": {
+    "catalog_version": {
+      "const": 1
+    },
+    "primitives": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/primitive"
+      }
+    }
+  },
+  "$defs": {
+    "primitive": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "capability_group",
+        "risk_level",
+        "default_policy",
+        "description",
+        "parameters",
+        "audit_fields"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$"
+        },
+        "capability_group": {
+          "type": "string",
+          "enum": [
+            "process.launch",
+            "desktop.observe",
+            "desktop.input",
+            "desktop.capture",
+            "browser.control",
+            "filesystem.read",
+            "filesystem.write",
+            "network.request",
+            "mcp.call",
+            "system.settings.read",
+            "system.settings.write",
+            "runtime.control"
+          ]
+        },
+        "risk_level": {
+          "type": "string",
+          "enum": ["low", "medium", "high"]
+        },
+        "default_policy": {
+          "type": "string",
+          "enum": ["disabled", "ask", "auto"]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 240
+        },
+        "parameters": {
+          "type": "object",
+          "required": ["type", "properties", "additionalProperties"],
+          "properties": {
+            "type": { "const": "object" },
+            "additionalProperties": { "const": false },
+            "required": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "properties": {
+              "type": "object"
+            }
+          }
+        },
+        "audit_fields": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          }
+        }
+      }
+    }
+  }
+}
