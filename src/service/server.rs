@@ -782,7 +782,9 @@ pub async fn serve_uds(config: ServiceConfig, shutdown: Arc<AtomicBool>) -> Resu
         match listener.accept() {
             Ok((mut stream, _addr)) => {
                 let state_ref = Arc::clone(&state);
-                tokio::spawn(async move {
+                let handle = tokio::runtime::Handle::current();
+                tokio::task::spawn_blocking(move || {
+                    let _guard = handle.enter();
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));

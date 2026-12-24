@@ -138,7 +138,7 @@ mod tests {
         (root, sock, tok)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn uds_service_enforces_auth_preserves_tasks_and_shuts_down_cleanly() {
         let (root, sock, tok) = temp_service_paths();
         let shutdown = Arc::new(AtomicBool::new(false));
