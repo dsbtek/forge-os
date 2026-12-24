@@ -5,6 +5,12 @@
 **Date:** 23 December 2026\
 **Product:** ForgeOS --- local-first, cross-platform desktop AI agent
 
+> **Status (24 December 2026):** The product vision and phase order in
+> [mission.md](./mission.md) and [roadmap.md](./roadmap.md) take
+> precedence; see [techstack.md](./techstack.md) for the current stack.
+> This document remains the detailed reference for voice, IPC, UI,
+> memory, security, and cloud learning.
+
 ------------------------------------------------------------------------
 
 ## 1. Executive Summary

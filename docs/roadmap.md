@@ -1,215 +1,262 @@
 # ForgeOS Roadmap
 
-This roadmap turns the mission into a sequence of testable capabilities. Each phase should produce a useful, locally runnable increment. Cloud contribution and cross-machine learning are later extensions, not prerequisites for desktop automation.
+This roadmap turns the [mission](./mission.md) into a sequence of testable capabilities built around one idea: **an agent that uses skills to work on any task**, following the loop *Plan → Act → Verify → Learn*.
 
-## Phase 0 — Define the safe operating boundary
+Each phase produces a useful, locally runnable increment. The order follows the [technical design document](./ForgeOS_Technical_Design_Document.md) (TDD) recommendation: build a reliable core, then a background service and IPC, and only then voice, the ambient overlay, and the control center. Cloud learning is a later, optional extension.
 
-**Build**
+```mermaid
+flowchart LR
+    P0["0 Boundary"] --> P1["1 Agent loop"] --> P2["2 Skills v2"] --> P3["3 Desktop control"] --> P4["4 Verify and recover"]
+    P4 --> P5["5 Service and IPC"] --> P6["6 Memory and learning"] --> P7["7 Broaden surfaces"]
+    P5 --> P8["8 Voice and ambient"] --> P9["9 Control center"]
+    P6 --> P10["10 Cloud learning (optional)"]
+```
 
-- Set the initial Linux desktop profile and first applications in the [Phase 0 scope](./phase-0/platform-scope.md).
-- Define action grants, teaching controls, sensitive-action approvals, and data handling in the [permission model](./phase-0/permission-model.md).
-- Specify a versioned skill format and machine-readable schema in the [skill format](./phase-0/skill-format.md).
-- Record threats and required controls in the [threat model](./phase-0/threat-model.md).
+## Current state
 
-**Exit criteria**
+The repository is a CLI-first Rust prototype (`forgeos-agent-cli`). Code that already exists is reused as the foundation for the phases below:
 
-- The target OS profile and initial applications are explicit, with unsupported environments clearly identified.
-- The permission model defines default-deny behavior, approvals, cancellation, and data retention.
-- The skill schema validates a sample workflow and requires declared capabilities and verification.
-- Threat cases map to concrete mitigations and testable acceptance criteria.
+| Existing code / capability | Status today | Feeds phase |
+| --- | --- | --- |
+| Phase 0 specs: [platform scope](./phase-0/platform-scope.md), [permission model](./phase-0/permission-model.md), [skill format v1](./phase-0/skill-format.md), [threat model](./phase-0/threat-model.md) | Done | 0 |
+| `model/` OpenAI-compatible `llama.cpp` client, `planning/` structured plans, `trace.rs`, `config.rs` | Implemented | 1 |
+| `policy/` per-tool policies (`disabled` / `ask` / `auto`) in `tool-policy.json` | Implemented | 1, 3 |
+| `skills/retriever.rs`: hybrid embedding + keyword skill retrieval | Implemented | 2 |
+| `skills/manifest.rs`, `runner.rs`: strict v1 JSON manifests and a multi-step runner | Implemented | 2 (becomes the recipe engine) |
+| `skills/registry.rs`: immutable installed versions, activation, rollback | Implemented | 2, 6 |
+| `desktop/`: allow-listed `launch` (Firefox, Writer), consent-gated AT-SPI `observe`, `navigate <URL>` | Implemented (narrow) | 3 |
+| `ui.activate` (exact-name button) and `ui.type_text` (exact-name empty entry) | Implemented (narrow, disabled by default) | 3 (seeds for generic primitives) |
+| `verification/`: `url_exact_matches`, `url_origin_matches`, `window_title_matches`, `document_text_contains`, active-window readiness | Implemented | 4 |
+| `run-task`: conservative browser-navigation task matching | Implemented (narrow) | 1, 2 (superseded by the agent loop) |
+| `skills/teaching.rs`: bounded teach mode, redacted non-executable drafts | Implemented | 6 |
+| `history.rs`: opt-in navigation/skill-run history with retention | Implemented | 6 |
+| `workspace.read` / `workspace.write` (bounded, new files only) | Implemented | 7 |
+| `mcp/`: MCP server registration, discovery, policy-gated `mcp.call` (stdio / HTTP) | Implemented | 7 |
+| `voice/`: voice settings and flags only (no audio pipeline) | Settings only | 8 |
+| Background service, IPC, ambient overlay, Tauri control center, cloud learning | Not started | 5, 8, 9, 10 |
 
-Phase 0 produces specifications; it does not yet enable desktop observation or action. Runtime enforcement and user-facing controls are implemented in later phases.
+The current prototype's skills are **pre-authored workflows** run by narrow, hand-gated operations. The phases below generalize this into a skill-guided agent loop over generic tool primitives, keeping the same policy, consent, and verification guarantees.
 
-## Phase 1 — Local agent foundation
+---
 
-**Build**
+## Phase 0 — Safe operating boundary *(done, amended)*
 
-- Create the Rust agent process and task lifecycle: accept, plan, authorize, execute, verify, and report.
-- Add a local model gateway using the OpenAI-compatible `llama.cpp` API described in the model integration guide.
-- Add local configuration, structured logs with sensitive content excluded, and a user-visible execution trace.
-- Define interfaces for application discovery, launch, observation, action, and verification.
-- Keep typed and spoken (voice-to-text / text-to-voice) conversation input/output separate from action authorization and execution.
+**Already delivered:** the Linux desktop profile and first applications, default-deny permission model, skill format v1 with JSON schema, and threat model (see [Phase 0](./phase-0/README.md)).
 
-**Exit criteria**
+**Amendments for the new goal**
 
-- The agent can receive a task, call a local model, return a structured plan, and report a clear result without cloud access.
-- Model output is treated as untrusted input and cannot directly bypass action policy.
-
-## Phase 2 — Launch and control one application
-
-**Build**
-
-- Select one supported operating system and a small set of target applications for the first prototype.
-- Implement a controlled application catalog with validated launch targets and explicit arguments.
-- Prefer application APIs, accessibility/UI automation interfaces, or other stable semantic controls over blind coordinate replay.
-- Add foreground-app checks, timeouts, cancellation, and safe handling for missing or unexpected UI state.
-
-**Implemented initial slices:** `cargo run -- launch firefox` and `cargo run -- launch writer` start fixed allow-listed executables after an interactive confirmation. `cargo run -- observe firefox` and `cargo run -- observe writer` ask separately for consent, then read a bounded set of accessible names and roles from the selected application's active window. Observation is local, read-only, and not stored or sent to the model; general clicking and typing remain disabled, apart from the narrowly scoped Phase 4 button and text-entry actions.
-
-**Exit criteria**
-
-- A user can request an allowed application launch and see which application ForgeOS intends to open.
-- Unsupported applications and launch requests outside the configured policy fail clearly without attempting execution.
-- The agent can observe a bounded accessibility tree for the selected application's active window; launch readiness can be checked with an optional active-window check, while broader readiness verification remains future work.
-
-## Phase 3 — Explicit teaching and local skill capture
-
-**Build**
-
-- Add a deliberate teach mode with a clear start/stop indicator and an explanation of what is captured.
-- Capture only target-app focus, state, selection, and accessibility-tree events during an explicitly started session; do not subscribe to keyboard or text-change events.
-- Let the user pause, stop, cancel, review, redact names by default, rename, and discard a demonstration before saving it.
-- Store reviewed local drafts separately from executable skill manifests and private episodic memory.
+- Specify **skill format v2**: a `SKILL.md` package with frontmatter (`name`, `version`, `description`, `platforms`, `applications`, `capabilities`, `risk_level`, `inputs`, `outputs`, `dependencies`, `tests`, provenance), instruction sections, and optional resources. v1 JSON manifests become *recipes* callable from a skill.
+- Specify the **tool-primitive catalog**: each primitive's parameters, scope, capability group, default policy, and audit fields.
+- Define an initial **risk classification** for actions and skills (low / medium / high) and the approval each requires.
+- Update the threat model for **model-chosen actions**, **prompt injection through skills, app content, and memory**, and **cloud-model data egress**.
 
 **Exit criteria**
 
-- The user can teach one supported application flow, inspect/redact the semantic trace, and explicitly save or discard a local reference draft.
-- Drafts are non-executable, remain local, and are not sent to the model or shared.
-- Teach mode has explicit pause, stop, and cancel controls plus a bounded duration and event count.
+- A v2 skill and the primitive catalog validate against machine-readable schemas.
+- Every new threat has a mitigation and a testable acceptance criterion.
 
-**Implemented initial slice:** `cargo run -- teach firefox` and `cargo run -- teach writer` capture at most 50 events for up to 10 minutes from the selected application's active window. The user controls the session in the terminal; names are redacted by default during review, and saving requires a second explicit confirmation. Drafts are private local JSON files marked `executable: false`. Conversion into Version 1 skill manifests and action authoring remain future work because AT-SPI events do not reliably identify user intent, clicks, or typed text.
-
-## Phase 4 — Replay, adaptation, and verification
+## Phase 1 — Agent loop core
 
 **Build**
 
-- Dynamically retrieve relevant skills from the local library for a natural-language request (e.g., internet-browsing or coding skills) using semantic and keyword retrieval instead of pre-configured, hardcoded matching, and check prerequisites before execution.
-- Show a concise action plan and enforce user-configurable per-tool policies (`disabled`, `ask` for human-in-the-loop approval, or `auto` when explicitly toggled by the user).
-- Execute steps against observed application state, with bounded retries and recovery paths.
-- Add task-specific verification, such as checking a visible state change, a saved record, or an expected file.
-- Stop and ask when the interface differs materially from the learned workflow.
-- Add an explicit read-only internet-search tool for tasks needing current public information. Show the query and sources, treat results as untrusted evidence, and require separate authorization for any desktop action based on them.
-- Do not send private task context, desktop observations, or credentials to a search provider; do not submit forms or initiate downloads as part of search.
+- A bounded, tool-calling agent loop over the OpenAI-compatible API: observe → reason → propose one action → authorize → act → observe.
+- Task states: `planning`, `selecting_skills`, `executing`, `awaiting_approval`, `verifying`, `verified`, `partial`, `failed`, `cancelled`.
+- Step, wall-clock, and token/cost budgets. Cancellation checked before and during every action.
+- A **model-provider trait**: local `llama.cpp` by default, plus optional user-configured cloud providers, each with an explicit data-egress policy.
+- Strict validation of model tool calls (schema, known primitive, parameters within bounds) before policy evaluation.
+- A structured, user-visible execution trace and a local audit record of every action, with sensitive content excluded.
 
 **Exit criteria**
 
-- A user can ask ForgeOS to run a saved workflow, observe progress, and cancel it.
-- Each task ends with verified success, partial completion, or a specific failure reason.
-- Destructive or externally consequential actions cannot be silently replayed from a demonstration.
+- A CLI task runs the loop end to end with a local model and no cloud access.
+- Malformed, unknown, or out-of-policy tool calls are rejected and logged, and never executed.
+- The user can cancel at any step, and the final state is reported accurately.
 
-**Implemented initial slices:** `cargo run -- navigate <HTTP(S)-URL>` validates and normalizes a user-supplied URL, shows it for confirmation, then starts Firefox with a fixed `--new-window` argument. A separate consent prompt can authorize a bounded read-only AT-SPI check of Firefox toolbar text-entry labels and address-bar value; web-page content is not traversed, and only an exact normalized URL match is reported as verified. This verifies the address-bar destination, not page-load completion or site content. The strict Version 1 runner supports bounded multi-step manifests made from the implemented operations described below, with per-step policy authorization and verification. The local installer and registry still accept only the supported Firefox navigation shape, reject attempts to overwrite an existing version, and run exact IDs/versions. `cargo run -- run-task <task> <URL>` conservatively matches only explicit Firefox/browser navigation wording, uses no model for selection, and stops if the match is absent or ambiguous. The runner checks for cancellation between steps; interruption of in-flight operations and the full Phase 4 exit criteria remain future work.
-
-**Implemented additional slices:** `workspace.read` can read a UTF-8 text file from the current working directory after its tool policy authorizes the step. It accepts only a relative path, refuses symbolic links and non-regular files, caps reads at 64 KiB, and prints contents JSON-escaped. `workspace.write` can create a new UTF-8 file directly in the workspace root after explicit per-step approval or an explicit `auto` policy; in `ask` mode, the approval prompt displays the JSON-escaped contents for review. It caps content at 64 KiB, creates files with private permissions, and refuses existing paths rather than overwriting them. Workspace edits, nested-path writes, and other unsupported operations remain disabled.
-
-**Implemented additional slice:** `ui.activate` accepts a declared Firefox or LibreOffice Writer target and an exact accessible button name. It requires both `ui.observe` and `ui.activate` capabilities and policies; `ui.activate` is disabled by default. The runtime inspects only the active window, skips Firefox page content, and refuses truncated trees, duplicate names, hidden/disabled controls, non-button roles, or anything without one machine-readable `click` action. It never retries the action. This is not general UI automation; document editing, arbitrary web-page interaction, and other unsupported operations remain future work.
-
-**Implemented additional slice:** `ui.type_text` accepts reviewed text (up to 4 KiB) and an exact accessible entry name for a declared Firefox or LibreOffice Writer target. It requires both `ui.observe` and `ui.type_text` capabilities and policies; text entry remains disabled by default. The runtime scans only the active window, skips Firefox page content, and proceeds only for one visible, enabled, sensitive, single-line editable entry with the exact name and no existing text. It uses the accessibility text interface, verifies an exact readback, and never retries; controls, multiline content, duplicate names, truncated trees, and non-empty fields are refused. This narrow capability does not enable form submission, arbitrary web-page interaction, or document editing.
-
-**Implemented additional slices:** `window_title_matches` verifies an exact, bounded title from the selected Firefox or LibreOffice Writer active window. The manifest must declare the target and `ui.observe`; the check requires the `ui.observe` policy and separate observation consent in `ask` mode. The actual title is not included in the verification result. `url_origin_matches` compares the scheme, host, and effective port of the task URL with Firefox's bounded address-bar value, ignoring path, query, and fragment; it requires `url_ref: task.url`, a declared Firefox application, and `ui.observe` authorization. Browser-navigation skills still require exact URL verification. `document_text_contains` checks a reviewed phrase against one uniquely identified active LibreOffice Writer document-text node, with a 512-character phrase limit, a 64 Ki-character document read limit, bounded accessibility traversal, and `ui.observe` policy plus separate consent. The result exposes only match status; ambiguous, unavailable, oversized, or truncated text is not treated as verified.
-
-## Phase 5 — Memory, refinement, and reliability
+## Phase 2 — Skill system v2
 
 **Build**
 
-- Add local task history and semantic memory with explicit scopes, retention, inspection, and deletion.
-- Keep scratchpad/model orchestration separate from durable user-facing history, following the memory-mode patterns in the model integration guide.
-- Allow users to correct a skill after failed or changed application flows and preserve its previous version.
-- Build repeatable evaluation cases for success, recovery, unexpected UI changes, and permission denial.
+- A local skill library of `SKILL.md` packages, with an index of metadata and embeddings.
+- Hybrid retrieval (reusing `skills/retriever.rs`) that selects a small set of skills for each task and shows which skills were selected and why.
+- Progressive disclosure: only skill metadata goes into context at first, then the full body when a skill is selected, then resources and recipes on demand.
+- Capability check: a skill can only be used if its declared capabilities are a subset of what the user's policy allows. It never expands them.
+- v1 JSON manifests run as deterministic **recipes** (reusing `runner.rs`) that a skill or the agent can invoke.
+- Bundled starter skills: *operate a desktop app via accessibility*, *Firefox basics*, *LibreOffice Writer basics*.
+- CLI: `skills list | show | validate | install | activate | rollback`, building on the existing registry commands.
 
 **Exit criteria**
 
-- A user can review and delete stored task data and can revert a skill to a prior version.
-- Evaluations detect regressions in both completion and safety behavior.
-- The agent does not confuse inferred outcomes with independently verified results.
+- For a representative task set, the right skills are retrieved and loaded, and irrelevant ones are not.
+- A skill declaring capabilities beyond the policy is refused with a clear reason.
+- Skills can be inspected, versioned, activated, and rolled back locally.
 
-**Implemented initial slices:** Opt-in navigation history is disabled by default and records both direct Firefox navigation and saved-skill runs. It stores only the run source, optional skill ID/version, timestamp, and outcome; excludes task text, URLs, and observed UI content; retains at most 100 entries; supports configurable age-based retention; and provides CLI status, list, enable/disable, and user-confirmed clear operations. The local skill registry keeps installed versions immutable and supports explicit activation and rollback between versions. Semantic memory, history for other task types, and automated skill correction remain future work.
-
-## Phase 6 — Broaden platform and application coverage
+## Phase 3 — Generic desktop app control
 
 **Build**
 
-- Add application adapters behind stable interfaces rather than coupling task logic to one automation backend.
-- Expand operating-system and application coverage based on user demand and test availability.
-- Test accessibility, localization, scaling, latency, and application-version differences.
-- Publish compatibility metadata and clearly communicate unsupported workflows.
-- Add optional voice-to-text (STT) task input and text-to-voice (TTS) spoken responses so users can either speak to the agent or type, with explicit microphone permission, a visible listening/speaking state, user-controlled stop, local-first processing, and no raw-audio retention by default.
-- Add policy-gated connections to external MCP (Model Context Protocol) servers (e.g., Slack, GitHub, or local tools) over `stdio` or HTTP(S), with explicit server registration, tool discovery, and per-tool approval policy (`mcp.call`).
+- An application catalog with validated launch targets, plus **attach to a running app**. No arbitrary model-generated commands.
+- `ui.snapshot`: a bounded, redacted accessibility tree of the target window, with stable element references for the model.
+- Generic primitives that act on element references: `ui.click`, `ui.type`, `ui.key`, `ui.scroll`, `ui.select`, `ui.focus`. These generalize the existing exact-name `ui.activate` / `ui.type_text`.
+- Foreground and target-window re-checks before every action. Timeouts, bounded retries, and fail-closed handling of unexpected state.
+- An **opt-in vision fallback**: `ui.screenshot` of the target window, interpreted by a local (or explicitly allowed cloud) vision model, for apps with poor accessibility.
+- A per-primitive policy in `tool-policy.json`. Input and capture primitives default to `ask`.
 
 **Exit criteria**
 
-- Each supported platform/application combination has its own execution and verification coverage.
-- A skill is offered only where its declared requirements and permissions are satisfied.
-- Voice-to-text input and text-to-voice output can be enabled or disabled independently of desktop action permissions.
-- External MCP tool calls are governed by `tool-policy.json` (`disabled`, `ask`, or `auto`) and treat external server responses as untrusted data.
+- Without a skill written for that exact task, the agent completes multi-step tasks in Firefox and LibreOffice Writer through generic primitives.
+- Actions outside the target window, or against stale element references, are refused.
+- Vision fallback is off by default, clearly indicated when on, and never sends screenshots to the cloud without explicit opt-in.
 
-**Implemented initial slices:** MCP server registration, tool discovery, and policy-gated tool calls are implemented for `stdio` and HTTP(S) transports. Voice settings and flags are configurable, but speech recognition, audio capture, speech playback, and the user-facing listening/speaking flow remain future work. Broader platform/application compatibility coverage is also not yet demonstrated.
-
-## Phase 7 — Optional shared learning and distribution
+## Phase 4 — Verification and recovery
 
 **Build**
 
-- Add a separate, disabled-by-default contribution setting with local filtering, preview, and queue controls.
-- Accept only schema-validated, minimized evidence under an explicit consent policy; do not upload raw desktop traces by default.
-- Evaluate candidate skill improvements in isolation and publish immutable, signed packages.
-- Add staged rollout, local signature and compatibility checks, revocation, and rollback.
+- Success criteria come from the skill (`verification` / *Success criteria*) and the task. The runtime evaluates them with read-only checks, reusing and extending `verification/`.
+- A **verifier step that runs separately from the actor**: it re-observes the app state and does not rely on the model's own claim of success.
+- Replanning after failed actions or checks, within budgets. **Stop and ask** when the interface differs materially from what the skill expects.
+- Every task ends as *verified success*, *partial completion*, or a *specific failure* with evidence.
 
 **Exit criteria**
 
-- Local task execution works with contribution disabled or the network unavailable.
-- A user can stop contribution and clear pending uploads.
-- No candidate skill is installed without integrity verification and local policy checks.
-- Releases can be halted and rolled back without requiring a healthy cloud service.
+- False-success rate is measured on an evaluation task set, and no task is reported verified without passing checks.
+- Recovery from common UI timeouts and unexpected dialogs is demonstrated.
+- Destructive or externally visible actions are never repeated silently during recovery.
 
-## Desktop dashboard and ambient interface delivery
+## Phase 5 — Background service and IPC
 
-This cross-cutting implementation track translates the [technical design proposal](./ForgeOS_Technical_Design_Document.md) and its [desktop dashboard](./ForgeOS%20AI%20Desktop%20Dashboard.png) and [futuristic dashboard](./ForgeOS%20Futuristic%20AI%20Dashboard.png) concepts into incremental work. The concepts are visual references, not evidence of existing functionality: the repository remains CLI-first, and the background service, UI IPC, Tauri dashboard, and ambient interface are not implemented. The metrics, memory counts, model status, and cloud-learning state shown in the images are illustrative and must never be presented as live product data without a real, authorized source.
+**Build** (TDD §6)
 
-### Stage 1 — Runtime service and UI contract
+- A user-session background service that owns task execution, policy, memory, and skills. It starts at login only if the user enables it.
+- Local IPC over a Unix domain socket (named pipe on Windows later), restricted to the current user, with authenticated clients and a versioned, schema-validated message envelope.
+- Messages: `task.submit`, `task.status`, `task.cancel`, `task.approve`, `voice.session.start` / `stop`, `ui.open`, `memory.search`, `skill.update.check`, `health`.
+- Health checks, structured logs (`tracing`), graceful shutdown, cancellation tokens.
+- The CLI becomes an IPC client. Tasks keep running when a client disconnects.
 
-- Build on Phase 1's task lifecycle and Phase 2's application interfaces: move task ownership, policy enforcement, memory access, and execution out of any UI process and into a user-session background service.
-- Define versioned, schema-validated IPC for task submission, status/events, cancellation, approvals, health, and UI navigation. Authenticate local clients and restrict access to the current user; do not expose an unauthenticated network listener.
-- Keep task execution alive when a dashboard window closes; closing the UI must not implicitly cancel a task. Provide explicit cancellation and graceful service shutdown.
+**Exit criteria**
 
-**Exit criteria:** the CLI and a prototype UI can use the same local service contract; authorization remains runtime-enforced; unauthorized or malformed IPC is rejected; and an active task remains observable and controllable after the UI closes and reopens.
+- The CLI and a prototype client use the same service contract.
+- Unauthorized or malformed IPC is rejected, and no unauthenticated network listener exists.
+- An active task stays observable and controllable after the client closes and reopens.
 
-### Stage 2 — Ambient interaction and voice
+## Phase 6 — Memory, learning, and skill authoring
 
-- After the runtime/service contract is stable, implement the compact overlay and optional tray/shortcut entry points where supported by the target desktop environment. Follow the technical design's voice lifecycle, with distinct idle, listening, transcription, planning, approval, execution, verification, speaking, cancellation, error, and completion states.
-- Provide text input as a first-class fallback, an editable transcript where speech recognition is used, and immediate, visible stop/mute/cancel and interrupt controls. Sensitive-action approval remains explicit and independent of wake-word detection.
-- Keep wake detection and supported speech processing local by default, request microphone permission explicitly, retain no raw audio by default, and report unavailable platform/audio features honestly. Reduce animation and resource use while idle or hidden.
+**Build** (TDD §9, §16 Phase 5)
 
-**Exit criteria:** users can tell when audio capture is active, stop it immediately, switch to typing, inspect task progress and approvals, and distinguish verified results from uncertain or failed outcomes; voice can be disabled independently of desktop action permissions.
+- SQLite-backed memory types: **working** (session), **episodic** (task runs and outcomes), **semantic** (facts and preferences the user approved), **procedural** (skills), **learning evidence** (candidate lessons). Each record carries provenance, scope, timestamps, and retention.
+- `forge memory list | search | show | forget | stats`. Memory is untrusted data and never an authority.
+- **Draft skills from verified runs**: the user reviews, edits, and saves them as a new version, and they are never auto-activated.
+- Refine skills after failures, preserving the previous version (reusing the registry's rollback).
+- Teach mode (existing `skills/teaching.rs`) as an optional input to drafting.
+- A repeatable **evaluation suite** (success, recovery, UI changes, permission denial, prompt injection) that gates skill changes.
+- Extend opt-in history from navigation to all task types.
 
-### Stage 3 — Text-first Tauri control center
+**Exit criteria**
 
-- Build the Tauri control center with Home task entry, service/model readiness, recent activity, and a Tasks view for active and historical runs.
-- Show the reviewed plan, current step, progress, approval requests, cancellation, final outcome, and verification evidence. Distinguish verified success, partial completion, decline, and failure; never display an attempted action as a confirmed result.
-- Make UI state a view of the runtime rather than a second source of task or policy state. Show unavailable or unsupported capabilities explicitly instead of rendering simulated status.
+- The user can inspect and delete memory and history, and revert any skill version.
+- Skill changes only activate after passing evaluation without weakening safety checks.
+- Measured improvement on the repeatable task set.
 
-**Exit criteria:** a user can submit a text task, inspect and approve or decline requested actions, follow progress, cancel it, and see an accurate final result through the UI while the CLI continues to work.
+## Phase 7 — Broaden surfaces and platforms
 
-### Stage 4 — Data-backed control-center sections
+**Build**
 
-- Add Skills, Memory, Learning, System, and Settings sections incrementally, backed by existing or separately implemented runtime APIs: skill versions/capabilities and tests; inspectable, searchable, correctable, and deletable local memory; learning and contribution status; model/integration/health diagnostics; and privacy, permission, voice, and update settings.
-- Keep private local memory, eligible contribution evidence, and shared skill releases visibly distinct. Contribution remains off unless explicitly enabled; provide preview, pending-queue controls, and clear/stop controls before any upload capability is exposed.
-- Display CPU/RAM, model health, counts, success rates, and other dashboard summaries only when measured and defined. Identify unavailable, stale, or unsupported measurements; do not invent values or imply that mockup examples are current statistics.
+- **Browser control**: page interaction via the DevTools protocol (`browser.*`), with page content treated as untrusted.
+- **Sandboxed shell**: `shell.run` with allow-listed commands or a sandbox, working-directory scope, timeouts, and `ask` by default.
+- **Files**: `fs.read`, `fs.write`, `fs.move` with path scopes, no symlink escape, an overwrite policy, and dry-run (extending `workspace.read/write`).
+- **Network fetch / web search**: read-only, with sources shown and no private context sent.
+- **MCP**: the existing policy-gated `mcp.call` exposed to the agent loop as tools.
+- More Linux apps and desktop environments (Wayland/X11 matrix), then **Windows (UI Automation)** and **macOS (Accessibility API)** adapters behind the same desktop trait.
+- Published compatibility metadata. A skill is offered only where its requirements are met.
 
-**Exit criteria:** each displayed item has an identified data source and privacy scope; memory actions honor retention/deletion policy; contribution controls reflect actual policy and queue state; and unsupported functions cannot be mistaken for available controls.
+**Exit criteria**
 
-### Stage 5 — Integration, accessibility, and release validation
+- Each surface and platform has its own execution and verification test coverage.
+- Every new primitive is policy-gated, scoped, audited, and off or `ask` by default.
 
-- Apply the concepts' visual direction as a theme, not a substitute for usability: keyboard navigation, accessible labels and contrast, status icons/text in addition to color, and reduced-motion behavior are required.
-- Test service/UI continuity, permission-denial and cancellation flows, stale/disconnected service states, screen-reader/keyboard use, scaling/localization, and supported Linux desktop environments. Add platform-specific tray, shortcut, and overlay support only where validated.
-- Track false-success rate, cancellation latency, idle resource use, UI/service disconnects, and privacy-policy violations without collecting unnecessary personal content.
+## Phase 8 — Voice and ambient overlay
 
-**Exit criteria:** the UI reports runtime truth through supported IPC, safety-critical flows pass integration and accessibility checks, unsupported platform features are documented, and all dashboard metrics can be traced to privacy-reviewed sources.
+**Build** (TDD §4, §7)
 
-**Current status:** this delivery track is planned only. Existing CLI capabilities and settings are described in the phases above; they do not imply that the proposed service, dashboard sections, voice experience, or mockup widgets are available.
+- A local wake-word detector (default phrase **"Hey Forge"**, configurable), plus push-to-talk as an alternative.
+- `WakeWordDetector`, `SpeechToText`, `TextToSpeech` provider traits, with local engines selected after licensing and hardware evaluation.
+- A voice session state machine: idle → wake → listening → transcribing → planning → awaiting approval / executing → verifying → speaking → idle / cancelled.
+- An ambient overlay (waveform/particles) with distinct listening, thinking, speaking, executing, approval, error, and complete states. Colour is never the only indicator.
+- An editable transcript, text fallback, and immediate stop, mute, and interrupt controls.
+- Explicit microphone permission, no audio streamed before wake, and no raw audio kept by default.
+
+**Exit criteria**
+
+- A user can wake ForgeOS, give a task, hear a response, and stop the session without opening the dashboard.
+- Voice can be disabled independently of desktop action permissions, and sensitive actions still require explicit approval.
+- Unavailable platform audio or overlay features are reported honestly.
+
+## Phase 9 — Control center (Tauri)
+
+**Build** (TDD §5, [desktop dashboard](./ForgeOS%20AI%20Desktop%20Dashboard.png), [futuristic dashboard](./ForgeOS%20Futuristic%20AI%20Dashboard.png))
+
+- **Home**: task box ("What would you like me to do?"), voice orb ("Tap to speak or say Hey Forge"), quick actions, recent activity with outcome badges (Success / Updated / Recovered), the **Agent Status** panel (Planning task → Selecting skills → Executing actions → Verifying results), memory stats, system health, local-model selector, and cloud-learning toggle.
+- **Tasks**: active and historical runs, plan, current step, approvals, cancellation, verification evidence.
+- **Skills**: installed skills, versions, capabilities, tests, updates, rollback.
+- **Memory**: search, edit, delete, retention.
+- **Learning**: local and cloud learning status, contribution queue, skill updates.
+- **System**: model health, CPU/RAM, integrations, logs, platform capability status.
+- **Settings**: wake phrase, microphone, STT/TTS, model providers, tool policies, privacy, shortcuts, updates.
+- The UI is a view of the service, never a second source of task or policy state. It applies the visual tokens in [techstack](./techstack.md), with keyboard navigation, screen-reader labels, contrast, and reduced motion.
+
+**Exit criteria**
+
+- A user can submit, approve or decline, follow, and cancel a task and see an accurate outcome, while the CLI keeps working.
+- Every displayed metric has an identified, measured data source. The mockups' numbers ("842 facts", "96% success") are illustrative only and never shown as real data.
+
+## Phase 10 — Optional cloud learning and signed skills
+
+**Build** (TDD §10–11)
+
+- A contribution setting that is off by default, with local filtering, preview, a pending queue, and clear and stop controls.
+- Only schema-validated, minimized experience records are uploaded. Raw prompts, screenshots, audio, documents, and credentials are never sent.
+- Cloud pipeline: authenticated ingestion → validation and deduplication → aggregation → candidate skill proposal → isolated evaluation → signing → canary → progressive rollout → stable.
+- Client side: signature, hash, and compatibility checks, a known-good version kept locally, atomic switch, local health check, revocation, an emergency disable, and rollback that works offline.
+
+**Exit criteria**
+
+- Local execution works with contribution disabled or the network unavailable.
+- Tampered or incompatible updates are rejected. A failed update rolls back without the cloud.
+- Releases can be halted and revoked.
+
+---
+
+## Open decisions
+
+To be settled through small prototypes (from TDD §18 plus the new goal):
+
+1. Which wake-word engine supports "Hey Forge", the target platforms, latency, and license?
+2. Which local STT/TTS engines perform adequately on target hardware?
+3. Which Linux desktop environments (GNOME/KDE, Wayland/X11) are first-class?
+4. Which desktop automation and screen-capture APIs are viable on each platform?
+5. Which local vision model is good enough for the screenshot fallback, and when may a cloud model be used?
+6. What is the cloud-model egress policy (redaction, per-provider allow-lists, per-task consent)?
+7. What are the final skill format v2 details (frontmatter fields, resource types, recipe invocation)?
+8. What is the initial risk classification for primitives and skills?
+9. What evidence is sufficient to verify each class of task?
+10. Which contribution record types are allowed, and who approves shared releases at each risk level?
+11. What resource limits apply to idle listening, local inference, and background execution?
 
 ## Product measures
-
-Track a small set of measures across phases:
 
 | Measure | What it evaluates |
 | --- | --- |
 | Verified completion rate | Whether tasks achieve their stated outcome |
+| Completion on unseen tasks | Whether skills generalize beyond tasks they were written for |
 | False-success rate | Whether ForgeOS reports success without sufficient evidence |
-| Recovery and cancellation | Whether the agent handles errors and user stop requests correctly |
-| User intervention rate | Whether the workflow is understandable and appropriately cautious |
+| Recovery success and cancellation latency | Whether the agent handles errors and stop requests correctly |
+| Steps / time per task | Efficiency of the agent loop |
+| User intervention rate | Whether behavior is understandable and appropriately cautious |
 | Permission-policy violations | Whether actions exceed the user's grant |
 | Privacy-policy violations | Whether data is captured, retained, or shared outside policy |
-| Regression rate | Whether a skill or release breaks previously supported tasks |
+| Wake-word false activations, wake-to-listening and time-to-first-response latency | Voice quality and privacy |
+| Skill regression and rollback rate | Release quality and deployment health |
+| Idle resource use | CPU, memory, and battery efficiency |
 
 Establish baselines on a representative, consented task set before setting numeric targets. Report results by task, platform, application, and verification method where sample sizes allow.
 
-See the [mission](./mission.md) for product principles and [techstach](./techstach.md) for the proposed stack.
+See the [mission](./mission.md) for product principles, [techstack](./techstack.md) for the implementation stack, and the [technical design document](./ForgeOS_Technical_Design_Document.md) for subsystem detail.
