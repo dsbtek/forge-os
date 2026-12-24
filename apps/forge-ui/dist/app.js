@@ -38,12 +38,16 @@ function renderTaskCard(task) {
     ? `<button class="btn btn-danger" data-cancel="${escapeHtml(task.task_id)}">Cancel</button>`
     : '';
   const summary = task.report?.summary ? `<div class="small muted">${escapeHtml(task.report.summary)}</div>` : '';
+  const reason = task.report?.reason ? `<div class="small" style="color:var(--warning)">Detail: ${escapeHtml(task.report.reason)}</div>` : '';
+  const question = task.report?.pending_question ? `<div class="small" style="color:var(--primary)">Question: ${escapeHtml(task.report.pending_question)}</div>` : '';
   return `<div class="list-item">
     <div class="row-between">
       <strong>${escapeHtml(task.task_id)}</strong>
       <div><span class="badge ${badgeClass(task.state)}">${escapeHtml(task.state)}</span> ${cancelBtn}</div>
     </div>
     ${summary}
+    ${reason}
+    ${question}
     ${approvalHtml}
   </div>`;
 }

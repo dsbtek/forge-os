@@ -7,7 +7,7 @@ use crate::{
     agent::surfaces::{validate_fetch_url, validate_shell_command},
     desktop::{validate_element_ref, validate_key_chord, LaunchTarget, ScrollDirection},
     model::protocol::{RawToolCall, ToolDefinition},
-    policy::tool_config::ToolId,
+    policy::tool_config::{ToolApprovalMode, ToolId},
 };
 
 const MAX_URL_BYTES: usize = 2048;
@@ -380,96 +380,108 @@ struct TaskCompleteArgs {
     summary: String,
 }
 
-pub fn catalog_tool_definitions() -> Vec<ToolDefinition> {
-    vec![
-        ToolDefinition::function(
+/// Return only the tool definitions currently permitted by `policy` (not `Disabled`),
+/// plus runtime control tools (`task.complete`, `task.ask_user`) and optional skill tools.
+/// Keeping disabled tools out of the prompt both reduces attack surface and keeps prompt
+/// token counts small enough for 2048-context local `llama.cpp` models.
+pub fn catalog_tool_definitions_for_policy(
+    policy: &[(ToolId, ToolApprovalMode)],
+    has_skill_references: bool,
+    has_skill_recipes: bool,
+) -> Vec<ToolDefinition> {
+    let is_enabled = |id: ToolId| -> bool {
+        policy
+            .iter()
+            .find(|(t, _)| *t == id)
+            .map(|(_, m)| *m != ToolApprovalMode::Disabled)
+            .unwrap_or_else(|| id.default_mode() != ToolApprovalMode::Disabled)
+    };
+
+    let mut defs = Vec::new();
+    if is_enabled(ToolId::AppLaunch) {
+        defs.push(ToolDefinition::function(
             "app.launch",
-            "Launch an allow-listed desktop application (firefox or libreoffice-writer).",
+            "Launch firefox or libreoffice-writer.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["application"],
                 "properties": {
-                    "application": {
-                        "type": "string",
-                        "enum": ["firefox", "libreoffice-writer"]
-                    }
+                    "application": { "type": "string", "enum": ["firefox", "libreoffice-writer"] }
                 }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+        defs.push(ToolDefinition::function(
             "app.attach",
-            "Attach to an already-running allow-listed desktop application and inspect its active window title.",
+            "Attach to running firefox or libreoffice-writer.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["application"],
                 "properties": {
-                    "application": {
-                        "type": "string",
-                        "enum": ["firefox", "libreoffice-writer"]
-                    }
+                    "application": { "type": "string", "enum": ["firefox", "libreoffice-writer"] }
                 }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if is_enabled(ToolId::UiObserve) {
+        defs.push(ToolDefinition::function(
             "ui.snapshot",
-            "Capture a bounded accessibility snapshot with opaque element references (e.g. s1:e4) for generic UI actions.",
+            "Inspect active window accessibility tree with element refs.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["application"],
                 "properties": {
-                    "application": {
-                        "type": "string",
-                        "enum": ["firefox", "libreoffice-writer"]
-                    }
+                    "application": { "type": "string", "enum": ["firefox", "libreoffice-writer"] }
                 }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if is_enabled(ToolId::UiActivate) {
+        defs.push(ToolDefinition::function(
             "ui.click",
-            "Click an element referenced from the latest ui.snapshot of the target application.",
+            "Click element_ref from latest ui.snapshot.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["application", "element_ref"],
                 "properties": {
                     "application": { "type": "string", "enum": ["firefox", "libreoffice-writer"] },
-                    "element_ref": { "type": "string", "maxLength": 32 }
+                    "element_ref": { "type": "string" }
                 }
             }),
-        ),
-        ToolDefinition::function(
-            "ui.type",
-            "Type reviewed text (<= 4 KiB) into an editable element referenced from the latest ui.snapshot.",
+        ));
+        defs.push(ToolDefinition::function(
+            "ui.focus",
+            "Focus element_ref from latest ui.snapshot.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["application", "element_ref", "text"],
+                "required": ["application", "element_ref"],
                 "properties": {
                     "application": { "type": "string", "enum": ["firefox", "libreoffice-writer"] },
-                    "element_ref": { "type": "string", "maxLength": 32 },
-                    "text": { "type": "string", "maxLength": MAX_UI_TEXT_BYTES }
+                    "element_ref": { "type": "string" }
                 }
             }),
-        ),
-        ToolDefinition::function(
-            "ui.key",
-            "Send an allow-listed key or shortcut (e.g. Return, Escape, Ctrl+s) to the active target window.",
+        ));
+        defs.push(ToolDefinition::function(
+            "ui.select",
+            "Select option inside element_ref.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["application", "key"],
+                "required": ["application", "element_ref", "option"],
                 "properties": {
                     "application": { "type": "string", "enum": ["firefox", "libreoffice-writer"] },
-                    "key": { "type": "string", "maxLength": 32 }
+                    "element_ref": { "type": "string" },
+                    "option": { "type": "string" }
                 }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+        defs.push(ToolDefinition::function(
             "ui.scroll",
-            "Scroll the active target window in a direction (up/down/left/right) by 1..=10 steps.",
+            "Scroll active window (up/down/left/right, 1..10).",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -480,37 +492,41 @@ pub fn catalog_tool_definitions() -> Vec<ToolDefinition> {
                     "amount": { "type": "integer", "minimum": 1, "maximum": 10 }
                 }
             }),
-        ),
-        ToolDefinition::function(
-            "ui.select",
-            "Select a named option inside a selectable element from the latest ui.snapshot.",
+        ));
+    }
+    if is_enabled(ToolId::UiTypeText) {
+        defs.push(ToolDefinition::function(
+            "ui.type",
+            "Type text into editable element_ref.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["application", "element_ref", "option"],
+                "required": ["application", "element_ref", "text"],
                 "properties": {
                     "application": { "type": "string", "enum": ["firefox", "libreoffice-writer"] },
-                    "element_ref": { "type": "string", "maxLength": 32 },
-                    "option": { "type": "string", "maxLength": MAX_SELECT_OPTION_BYTES }
+                    "element_ref": { "type": "string" },
+                    "text": { "type": "string" }
                 }
             }),
-        ),
-        ToolDefinition::function(
-            "ui.focus",
-            "Focus an element referenced from the latest ui.snapshot.",
+        ));
+        defs.push(ToolDefinition::function(
+            "ui.key",
+            "Send allow-listed key chord (e.g. Return, Ctrl+s).",
             json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["application", "element_ref"],
+                "required": ["application", "key"],
                 "properties": {
                     "application": { "type": "string", "enum": ["firefox", "libreoffice-writer"] },
-                    "element_ref": { "type": "string", "maxLength": 32 }
+                    "key": { "type": "string" }
                 }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if is_enabled(ToolId::UiScreenshot) {
+        defs.push(ToolDefinition::function(
             "ui.screenshot",
-            "Opt-in vision fallback: capture a local screenshot of the active target window (disabled by default).",
+            "Capture local screenshot of active target window.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -519,166 +535,152 @@ pub fn catalog_tool_definitions() -> Vec<ToolDefinition> {
                     "application": { "type": "string", "enum": ["firefox", "libreoffice-writer"] }
                 }
             }),
-        ),
-        ToolDefinition::function(
-            "ui.observe",
-            "Read a bounded, read-only accessibility tree from an allow-listed app's active window.",
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["application"],
-                "properties": {
-                    "application": {
-                        "type": "string",
-                        "enum": ["firefox", "libreoffice-writer"]
-                    }
-                }
-            }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if is_enabled(ToolId::BrowserNavigate) {
+        defs.push(ToolDefinition::function(
             "browser.navigate",
-            "Open a validated HTTP(S) URL in Firefox.",
+            "Open an HTTP(S) URL in Firefox.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["url"],
-                "properties": {
-                    "url": { "type": "string", "maxLength": MAX_URL_BYTES }
-                }
+                "properties": { "url": { "type": "string" } }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if is_enabled(ToolId::WorkspaceRead) {
+        defs.push(ToolDefinition::function(
             "workspace.read",
-            "Read a UTF-8 text file from the current workspace directory (relative path, <= 64 KiB).",
+            "Read a relative UTF-8 workspace file.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["path"],
-                "properties": {
-                    "path": { "type": "string", "maxLength": MAX_PATH_BYTES }
-                }
+                "properties": { "path": { "type": "string" } }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if is_enabled(ToolId::WorkspaceWrite) {
+        defs.push(ToolDefinition::function(
             "workspace.write",
-            "Create a new UTF-8 file directly in the workspace root (<= 64 KiB, refuses overwrite).",
+            "Create a new UTF-8 file in workspace root.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["path", "content"],
-                "properties": {
-                    "path": { "type": "string", "maxLength": MAX_PATH_BYTES },
-                    "content": { "type": "string", "maxLength": MAX_WORKSPACE_CONTENT_BYTES }
-                }
+                "properties": { "path": { "type": "string" }, "content": { "type": "string" } }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if is_enabled(ToolId::FsMove) {
+        defs.push(ToolDefinition::function(
             "fs.move",
-            "Move a regular file inside the workspace without overwriting existing files (supports dry_run).",
+            "Move a workspace file (no overwrite).",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["source", "destination"],
                 "properties": {
-                    "source": { "type": "string", "maxLength": MAX_PATH_BYTES },
-                    "destination": { "type": "string", "maxLength": MAX_PATH_BYTES },
+                    "source": { "type": "string" },
+                    "destination": { "type": "string" },
                     "dry_run": { "type": "boolean" }
                 }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if is_enabled(ToolId::ShellRun) {
+        defs.push(ToolDefinition::function(
             "shell.run",
-            "Run an allow-listed sandboxed command profile (ls, pwd, uname, wc, read-only git, cargo check/test).",
+            "Run allow-listed command (ls, pwd, git status/diff/log, cargo check/test).",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["program"],
                 "properties": {
-                    "program": { "type": "string", "maxLength": 32 },
-                    "args": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 16 },
-                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 30 }
+                    "program": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } }
                 }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if is_enabled(ToolId::NetFetch) {
+        defs.push(ToolDefinition::function(
             "net.fetch",
-            "Read-only HTTPS GET fetch (no redirects, <= 32 KiB, treated as untrusted content).",
+            "Read-only HTTPS GET fetch.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["url"],
-                "properties": {
-                    "url": { "type": "string", "maxLength": MAX_URL_BYTES }
-                }
+                "properties": { "url": { "type": "string" } }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if is_enabled(ToolId::McpCall) {
+        defs.push(ToolDefinition::function(
             "mcp.call",
-            "Invoke a tool on a registered external MCP server under mcp.call policy.",
+            "Call a tool on a registered MCP server.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["server", "tool"],
                 "properties": {
-                    "server": { "type": "string", "maxLength": 64 },
-                    "tool": { "type": "string", "maxLength": 128 },
+                    "server": { "type": "string" },
+                    "tool": { "type": "string" },
                     "args": { "type": "object" }
                 }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if has_skill_references {
+        defs.push(ToolDefinition::function(
             "skill.read_reference",
-            "Read a reference note from a selected skill's references/ directory on demand.",
+            "Read a reference file from a selected skill.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["skill", "reference"],
-                "properties": {
-                    "skill": { "type": "string", "maxLength": 64 },
-                    "reference": { "type": "string", "maxLength": 128 }
-                }
+                "properties": { "skill": { "type": "string" }, "reference": { "type": "string" } }
             }),
-        ),
-        ToolDefinition::function(
+        ));
+    }
+    if has_skill_recipes {
+        defs.push(ToolDefinition::function(
             "recipe.run",
-            "Run a deterministic v1 JSON recipe from a selected skill's recipes/ directory under tool policy.",
+            "Run a JSON recipe from a selected skill.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["skill", "recipe"],
                 "properties": {
-                    "skill": { "type": "string", "maxLength": 64 },
-                    "recipe": { "type": "string", "maxLength": 128 },
-                    "url": { "type": "string", "maxLength": MAX_URL_BYTES }
+                    "skill": { "type": "string" },
+                    "recipe": { "type": "string" },
+                    "url": { "type": "string" }
                 }
             }),
-        ),
-        ToolDefinition::function(
-            "task.ask_user",
-            "Pause and ask the user for clarification or guidance when the UI diverges from expectations.",
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["question", "reason"],
-                "properties": {
-                    "question": { "type": "string", "maxLength": MAX_QUESTION_BYTES },
-                    "reason": { "type": "string", "maxLength": MAX_QUESTION_BYTES }
-                }
-            }),
-        ),
-        ToolDefinition::function(
-            "task.complete",
-            "Signal that the task is complete and provide a concise summary for verification.",
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["summary"],
-                "properties": {
-                    "summary": { "type": "string", "maxLength": MAX_SUMMARY_BYTES }
-                }
-            }),
-        ),
-    ]
+        ));
+    }
+    defs.push(ToolDefinition::function(
+        "task.ask_user",
+        "Ask the user when uncertain or UI diverges.",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["question", "reason"],
+            "properties": { "question": { "type": "string" }, "reason": { "type": "string" } }
+        }),
+    ));
+    defs.push(ToolDefinition::function(
+        "task.complete",
+        "Signal task completion with a concise summary.",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["summary"],
+            "properties": { "summary": { "type": "string" } }
+        }),
+    ));
+    defs
 }
 
 /// Strictly validate a model-proposed tool call before policy evaluation.

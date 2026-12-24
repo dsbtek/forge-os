@@ -182,10 +182,15 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 .await
                 .context("Could not reach the configured model provider")?;
             if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                let snippet: String = body.trim().chars().take(240).collect();
+                if snippet.is_empty() {
+                    bail!("Model provider '{}' returned HTTP {status}", self.provider_id);
+                }
                 bail!(
-                    "Model provider '{}' returned HTTP {}",
-                    self.provider_id,
-                    response.status()
+                    "Model provider '{}' returned HTTP {status}: {snippet}",
+                    self.provider_id
                 );
             }
             let parsed: ToolChatResponse = response
