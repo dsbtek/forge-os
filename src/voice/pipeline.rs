@@ -1,13 +1,27 @@
 #![allow(dead_code)]
 
-use std::process::Command;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use anyhow::{bail, Context, Result};
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 
-use crate::model::provider::BoxFuture;
+use crate::{
+    model::provider::BoxFuture,
+    storage::{create_private_file, data_home_directory, ensure_private_directory},
+};
 
 pub const DEFAULT_WAKE_PHRASE: &str = "Hey Forge";
+pub const GATEWAY_AUDIO_MODEL: &str = "lfm3-audio-2b";
+pub const MAX_STT_AUDIO_BYTES: usize = 10 * 1024 * 1024;
+const MAX_TTS_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct AudioInput {
@@ -224,26 +238,31 @@ impl VoiceSessionMachine {
 pub struct VoiceCapabilities {
     pub os: &'static str,
     pub audio_capture_backend: Option<&'static str>,
+    pub audio_playback_backend: Option<&'static str>,
     pub local_stt_backend: Option<&'static str>,
     pub local_tts_backend: Option<&'static str>,
+    pub gateway_audio_model: &'static str,
     pub wake_word_engine: Option<&'static str>,
     pub text_fallback: bool,
     pub notes: &'static str,
 }
 
-/// Probe local PATH honestly for audio capture, STT, and TTS backends.
+/// Probe local PATH honestly for audio capture, playback, STT, and TTS backends.
 pub fn detect_voice_capabilities() -> VoiceCapabilities {
     let audio_capture_backend = first_on_path(&["pw-record", "arecord", "rec"]);
+    let audio_playback_backend = first_on_path(&["pw-play", "paplay", "aplay"]);
     let local_stt_backend = first_on_path(&["whisper-cli", "whisper", "vosk-transcriber"]);
     let local_tts_backend = first_on_path(&["piper", "espeak-ng", "espeak", "spd-say"]);
     VoiceCapabilities {
         os: std::env::consts::OS,
         audio_capture_backend,
+        audio_playback_backend,
         local_stt_backend,
         local_tts_backend,
+        gateway_audio_model: GATEWAY_AUDIO_MODEL,
         wake_word_engine: None,
         text_fallback: true,
-        notes: "Local-only voice pipeline; unavailable backends report honestly and fall back to text.",
+        notes: "Supports local binaries and gateway lfm3-audio-2b (/v1/audio/transcriptions, /v1/audio/speech); unavailable backends fall back to text.",
     }
 }
 
@@ -288,9 +307,279 @@ impl TextToSpeech for LocalSystemTts {
     }
 }
 
+/// Gateway STT adapter calling `POST /v1/audio/transcriptions` with `lfm3-audio-2b`.
+pub struct GatewaySttAdapter {
+    client: Client,
+    base_url: Url,
+    api_key: Option<String>,
+    language: Option<String>,
+}
+
+impl GatewaySttAdapter {
+    pub fn new(base_url: Url, api_key: Option<String>, language: Option<String>) -> Result<Self> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("Could not initialize gateway STT HTTP client")?;
+        Ok(Self {
+            client,
+            base_url,
+            api_key,
+            language,
+        })
+    }
+
+    pub fn load_wav_file(path: &Path) -> Result<AudioInput> {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("Could not inspect audio file {}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!("Audio file must be a regular file, not a symlink");
+        }
+        if meta.len() == 0 || meta.len() > MAX_STT_AUDIO_BYTES as u64 {
+            bail!("Audio file must be between 1 byte and {MAX_STT_AUDIO_BYTES} bytes");
+        }
+        let pcm_bytes = fs::read(path)
+            .with_context(|| format!("Could not read audio file {}", path.display()))?;
+        Ok(AudioInput {
+            pcm_bytes,
+            sample_rate_hz: 16_000,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct TranscriptionResponse {
+    text: String,
+}
+
+impl SpeechToText for GatewaySttAdapter {
+    fn transcribe<'a>(&'a self, audio: AudioInput) -> BoxFuture<'a, Result<Transcript>> {
+        Box::pin(async move {
+            if audio.pcm_bytes.is_empty() || audio.pcm_bytes.len() > MAX_STT_AUDIO_BYTES {
+                bail!("Audio payload must be between 1 and {MAX_STT_AUDIO_BYTES} bytes");
+            }
+            let boundary = format!("----ForgeOSBoundary{}", std::process::id());
+            let body = build_stt_multipart_body(
+                &boundary,
+                &audio.pcm_bytes,
+                GATEWAY_AUDIO_MODEL,
+                self.language.as_deref(),
+            );
+            let url = gateway_endpoint(&self.base_url, "v1/audio/transcriptions");
+            let mut req = self
+                .client
+                .post(url)
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(body);
+            if let Some(key) = self.api_key.as_deref() {
+                req = req.bearer_auth(key);
+            }
+            let resp = req
+                .send()
+                .await
+                .context("Could not reach gateway STT endpoint (/v1/audio/transcriptions)")?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let snippet: String = resp
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect();
+                bail!("Gateway STT returned HTTP {status}: {snippet}");
+            }
+            let parsed: TranscriptionResponse = resp
+                .json()
+                .await
+                .context("Gateway STT returned invalid transcription JSON")?;
+            Ok(Transcript {
+                text: parsed.text.trim().to_owned(),
+                editable: true,
+            })
+        })
+    }
+}
+
+pub fn build_stt_multipart_body(
+    boundary: &str,
+    wav_bytes: &[u8],
+    model: &str,
+    language: Option<&str>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(wav_bytes.len() + 512);
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(wav_bytes);
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
+        )
+        .as_bytes(),
+    );
+    if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    out
+}
+
+/// Gateway TTS adapter calling `POST /v1/audio/speech` with `lfm3-audio-2b`.
+/// Retains no raw audio by default (deletes temporary playback WAV immediately after playing).
+pub struct GatewayTtsAdapter {
+    client: Client,
+    base_url: Url,
+    api_key: Option<String>,
+    output_path: Option<PathBuf>,
+}
+
+impl GatewayTtsAdapter {
+    pub fn new(
+        base_url: Url,
+        api_key: Option<String>,
+        output_path: Option<PathBuf>,
+    ) -> Result<Self> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("Could not initialize gateway TTS HTTP client")?;
+        Ok(Self {
+            client,
+            base_url,
+            api_key,
+            output_path,
+        })
+    }
+}
+
+impl TextToSpeech for GatewayTtsAdapter {
+    fn synthesize<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<AudioOutput>> {
+        Box::pin(async move {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.len() > 1000 {
+                bail!("TTS text must be between 1 and 1000 bytes");
+            }
+            let url = gateway_endpoint(&self.base_url, "v1/audio/speech");
+            let mut req = self.client.post(url).json(&serde_json::json!({
+                "model": GATEWAY_AUDIO_MODEL,
+                "input": trimmed,
+            }));
+            if let Some(key) = self.api_key.as_deref() {
+                req = req.bearer_auth(key);
+            }
+            let resp = req
+                .send()
+                .await
+                .context("Could not reach gateway TTS endpoint (/v1/audio/speech)")?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let snippet: String = resp
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect();
+                bail!("Gateway TTS returned HTTP {status}: {snippet}");
+            }
+            let wav_bytes = resp
+                .bytes()
+                .await
+                .context("Could not read gateway TTS audio payload")?;
+            if wav_bytes.is_empty() || wav_bytes.len() > MAX_TTS_AUDIO_BYTES {
+                bail!("Gateway TTS returned invalid audio size ({} bytes)", wav_bytes.len());
+            }
+
+            if let Some(out_path) = &self.output_path {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.exists() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(out_path, &wav_bytes)
+                    .with_context(|| format!("Could not write WAV output to {}", out_path.display()))?;
+                return Ok(AudioOutput {
+                    spoken_chars: trimmed.chars().count(),
+                    backend: format!("gateway:{GATEWAY_AUDIO_MODEL} -> {}", out_path.display()),
+                });
+            }
+
+            // Ephemeral private playback: write 0600 temp WAV, play, and immediately delete.
+            let Some(player) = first_on_path(&["pw-play", "paplay", "aplay"]) else {
+                bail!(
+                    "Gateway TTS synthesized {} bytes, but no local WAV player (pw-play, paplay, aplay) was found; pass --output <path> to save it",
+                    wav_bytes.len()
+                );
+            };
+            static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+            let tmp_dir = data_home_directory()?.join("forgeos").join("tmp-audio");
+            ensure_private_directory(&tmp_dir, "temporary audio")?;
+            let tmp_path = tmp_dir.join(format!(
+                "tts-{}-{}.wav",
+                std::process::id(),
+                NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            {
+                let mut f = create_private_file(&tmp_path)?;
+                f.write_all(&wav_bytes)?;
+                f.sync_all()?;
+            }
+            let status = Command::new(player)
+                .arg(&tmp_path)
+                .env_remove("API_KEY")
+                .status();
+            let _ = fs::remove_file(&tmp_path);
+            let status = status.with_context(|| format!("Could not invoke audio player '{player}'"))?;
+            if !status.success() {
+                bail!("Audio player '{player}' exited with status {status}");
+            }
+            Ok(AudioOutput {
+                spoken_chars: trimmed.chars().count(),
+                backend: format!("gateway:{GATEWAY_AUDIO_MODEL} ({player})"),
+            })
+        })
+    }
+}
+
+fn gateway_endpoint(base_url: &Url, path: &str) -> Url {
+    let mut url = base_url.clone();
+    let base_path = url.path().trim_end_matches('/');
+    url.set_path(&format!("{base_path}/{path}"));
+    url
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{VoiceSessionMachine, VoiceSessionState};
+    use super::{build_stt_multipart_body, VoiceSessionMachine, VoiceSessionState};
+
+    #[test]
+    fn builds_valid_multipart_stt_request_body() {
+        let body = build_stt_multipart_body("BOUND", b"RIFFfakewav", "lfm3-audio-2b", Some("English"));
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("--BOUND\r\n"));
+        assert!(text.contains("name=\"file\"; filename=\"speech.wav\""));
+        assert!(text.contains("RIFFfakewav"));
+        assert!(text.contains("name=\"model\"\r\n\r\nlfm3-audio-2b\r\n"));
+        assert!(text.contains("name=\"language\"\r\n\r\nEnglish\r\n"));
+        assert!(text.ends_with("--BOUND--\r\n"));
+    }
 
     #[test]
     fn voice_session_enforces_stt_mute_and_immediate_stop() {

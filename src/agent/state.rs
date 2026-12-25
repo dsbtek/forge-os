@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::trace::ExecutionTrace;
+use crate::{model::protocol::GatewayResponseMeta, trace::ExecutionTrace};
 
 use super::{audit::AuditEntry, verifier::VerificationCheckEvidence};
 
@@ -70,8 +70,11 @@ pub struct AgentReport {
     pub pending_question: Option<String>,
     pub steps_executed: usize,
     pub replan_count: usize,
+    pub compactions_triggered: usize,
     pub tokens_used: u64,
     pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_gateway_meta: Option<GatewayResponseMeta>,
     pub selected_skills: Vec<String>,
     pub verification_evidence: Vec<VerificationCheckEvidence>,
     pub trace: ExecutionTrace,

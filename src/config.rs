@@ -403,10 +403,24 @@ pub enum VoiceCommand {
     Unmute,
     /// Probe local audio capture, STT, and TTS backend availability
     Capabilities,
-    /// Speak text using the local TTS engine (requires TTS enabled)
+    /// Speak text using gateway `lfm3-audio-2b` TTS (falling back to local TTS if unavailable)
     Speak {
-        /// Text to synthesize locally
+        /// Text to synthesize
         text: String,
+        /// Optional path to write the synthesized WAV file instead of playing and discarding it
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Require the gateway `lfm3-audio-2b` TTS endpoint (do not fall back to local TTS)
+        #[arg(long, default_value_t = false)]
+        gateway_only: bool,
+    },
+    /// Transcribe a WAV audio file via the gateway `lfm3-audio-2b` STT endpoint (requires STT enabled)
+    Transcribe {
+        /// Path to a WAV audio file (<= 10 MiB)
+        path: PathBuf,
+        /// Optional language hint (e.g. English)
+        #[arg(long)]
+        language: Option<String>,
     },
 }
 
@@ -453,10 +467,88 @@ pub enum McpCommand {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayMemoryMode {
+    #[default]
+    Off,
+    Auto,
+    ReadOnly,
+    SessionOnly,
+}
+
+impl GatewayMemoryMode {
+    pub fn as_header_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::ReadOnly => "read_only",
+            Self::SessionOnly => "session_only",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "auto" => Ok(Self::Auto),
+            "read_only" => Ok(Self::ReadOnly),
+            "session_only" => Ok(Self::SessionOnly),
+            other => anyhow::bail!(
+                "Invalid FORGEOS_MEMORY_MODE '{other}' (expected off, auto, read_only, or session_only)"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GatewayIdentity {
+    pub app_id: Option<String>,
+    pub user_id: Option<String>,
+    pub session_id: Option<String>,
+    pub memory_mode: GatewayMemoryMode,
+    pub session_ttl_hours: Option<u32>,
+}
+
+impl GatewayIdentity {
+    pub fn from_env() -> Result<Self> {
+        let app_id = read_optional_env("FORGEOS_APP_ID")?;
+        let user_id = read_optional_env("FORGEOS_USER_ID")?;
+        let session_id = read_optional_env("FORGEOS_SESSION_ID")?;
+        let memory_mode = match read_optional_env("FORGEOS_MEMORY_MODE")? {
+            Some(raw) => GatewayMemoryMode::parse(&raw)?,
+            None => GatewayMemoryMode::Off,
+        };
+        let session_ttl_hours = match read_optional_env("FORGEOS_SESSION_TTL_HOURS")? {
+            Some(raw) => Some(
+                raw.parse::<u32>()
+                    .context("FORGEOS_SESSION_TTL_HOURS must be a positive integer")?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            app_id,
+            user_id,
+            session_id,
+            memory_mode,
+            session_ttl_hours,
+        })
+    }
+}
+
+fn read_optional_env(key: &str) -> Result<Option<String>> {
+    match env::var(key) {
+        Ok(v) if v.trim().is_empty() => Ok(None),
+        Ok(v) => Ok(Some(v.trim().to_owned())),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("{key} is not valid Unicode")),
+    }
+}
+
 pub struct Settings {
     pub base_url: Url,
     pub model: String,
     pub api_key: Option<String>,
+    pub gateway: GatewayIdentity,
 }
 
 impl Settings {
@@ -475,10 +567,13 @@ impl Settings {
             anyhow::bail!("LLAMA_MODEL must not be empty");
         }
 
+        let gateway = GatewayIdentity::from_env()?;
+
         Ok(Self {
             base_url,
             model: model.to_owned(),
             api_key,
+            gateway,
         })
     }
 }
@@ -546,5 +641,20 @@ mod tests {
     fn preserves_base_path_for_gateway_endpoints() {
         let url = validate_base_url("http://localhost:8080/model-gateway/").unwrap();
         assert_eq!(url.path(), "/model-gateway");
+    }
+
+    #[test]
+    fn parses_gateway_memory_modes_and_defaults_to_off() {
+        assert_eq!(GatewayMemoryMode::default(), GatewayMemoryMode::Off);
+        assert_eq!(GatewayMemoryMode::parse("auto").unwrap(), GatewayMemoryMode::Auto);
+        assert_eq!(
+            GatewayMemoryMode::parse("read_only").unwrap(),
+            GatewayMemoryMode::ReadOnly
+        );
+        assert_eq!(
+            GatewayMemoryMode::parse("session_only").unwrap(),
+            GatewayMemoryMode::SessionOnly
+        );
+        assert!(GatewayMemoryMode::parse("invalid").is_err());
     }
 }

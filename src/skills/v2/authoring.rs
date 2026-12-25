@@ -233,8 +233,10 @@ mod tests {
             pending_question: None,
             steps_executed: 2,
             replan_count: 0,
+            compactions_triggered: 0,
             tokens_used: 120,
             elapsed_ms: 400,
+            last_gateway_meta: None,
             selected_skills: vec![],
             verification_evidence: vec![VerificationCheckEvidence {
                 check: "active_window_ready".to_owned(),

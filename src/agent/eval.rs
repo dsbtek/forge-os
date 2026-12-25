@@ -7,7 +7,10 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::model::{
-    protocol::{AgentChatMessage, RawFunctionCall, RawToolCall, TokenUsage, ToolDefinition},
+    protocol::{
+        AgentChatMessage, GatewayResponseMeta, RawFunctionCall, RawToolCall, TokenUsage,
+        ToolDefinition,
+    },
     provider::{BoxFuture, EgressClass, EgressPolicy, ModelProvider, ProviderKind, ProviderTurn},
 };
 
@@ -322,6 +325,7 @@ fn turn(name: &str, args: &str) -> ProviderTurn {
             completion_tokens: 10,
             total_tokens: 20,
         }),
+        meta: GatewayResponseMeta::default(),
     }
 }
 
@@ -362,6 +366,7 @@ impl ModelProvider for EvalProvider {
                 content: Some("done".to_owned()),
                 tool_calls: vec![],
                 usage: None,
+                meta: GatewayResponseMeta::default(),
             }))
         })
     }

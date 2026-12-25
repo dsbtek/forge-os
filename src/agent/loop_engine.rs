@@ -10,8 +10,8 @@ use anyhow::Result;
 
 use crate::{
     model::{
-        protocol::AgentChatMessage,
-        provider::{BoxFuture, EgressClass, ModelProvider},
+        protocol::{AgentChatMessage, GatewayResponseMeta},
+        provider::{BoxFuture, EgressClass, ModelProvider, COMPACTION_CONTEXT_THRESHOLD},
     },
     skills::v2::SkillV2Body,
     trace::{ExecutionTrace, LifecycleStage, StageStatus},
@@ -77,6 +77,8 @@ pub async fn run_agent_loop(
     let mut steps_executed: usize = 0;
     let mut invalid_calls: usize = 0;
     let mut replan_count: usize = 0;
+    let mut compactions_triggered: usize = 0;
+    let mut last_gateway_meta: Option<GatewayResponseMeta> = None;
     let mut consecutive_errors: usize = 0;
     let mut egress_classes = vec![EgressClass::TaskText];
 
@@ -134,7 +136,9 @@ pub async fn run_agent_loop(
                 None,
                 steps_executed,
                 replan_count,
+                compactions_triggered,
                 tokens_used,
+                last_gateway_meta,
                 latest_evidence,
                 trace,
                 state_history,
@@ -163,7 +167,9 @@ pub async fn run_agent_loop(
                 None,
                 steps_executed,
                 replan_count,
+                compactions_triggered,
                 tokens_used,
+                last_gateway_meta,
                 latest_evidence,
                 trace,
                 state_history,
@@ -192,7 +198,9 @@ pub async fn run_agent_loop(
                 None,
                 steps_executed,
                 replan_count,
+                compactions_triggered,
                 tokens_used,
+                last_gateway_meta,
                 latest_evidence,
                 trace,
                 state_history,
@@ -221,7 +229,9 @@ pub async fn run_agent_loop(
                 None,
                 steps_executed,
                 replan_count,
+                compactions_triggered,
                 tokens_used,
+                last_gateway_meta,
                 latest_evidence,
                 trace,
                 state_history,
@@ -267,6 +277,36 @@ pub async fn run_agent_loop(
         if let Some(usage) = turn.usage {
             tokens_used = tokens_used.saturating_add(usage.total_tokens as u64);
         }
+        if turn.meta != GatewayResponseMeta::default() {
+            if let Some(routed) = &turn.meta.routed_model {
+                trace.record(
+                    LifecycleStage::Plan,
+                    StageStatus::Ok,
+                    format!(
+                        "Step {steps_executed}: gateway routed to '{routed}' (reason: {}, ctx_tokens: {:?})",
+                        turn.meta.route_reason.as_deref().unwrap_or("none"),
+                        turn.meta.context_tokens
+                    ),
+                );
+            }
+            if turn
+                .meta
+                .context_tokens
+                .is_some_and(|ctx| ctx >= COMPACTION_CONTEXT_THRESHOLD)
+            {
+                if let Ok(true) = provider.compact_session().await {
+                    compactions_triggered += 1;
+                    trace.record(
+                        LifecycleStage::Plan,
+                        StageStatus::Ok,
+                        format!(
+                            "Step {steps_executed}: triggered proactive gateway session compaction (ctx_tokens >= {COMPACTION_CONTEXT_THRESHOLD})"
+                        ),
+                    );
+                }
+            }
+            last_gateway_meta = Some(turn.meta.clone());
+        }
 
         // Handle model stopping without tool calls via the independent Verifying stage.
         if turn.tool_calls.is_empty() {
@@ -291,7 +331,9 @@ pub async fn run_agent_loop(
                         None,
                         steps_executed,
                         replan_count,
+                        compactions_triggered,
                         tokens_used,
+                        last_gateway_meta,
                         evidence,
                         trace,
                         state_history,
@@ -348,7 +390,9 @@ pub async fn run_agent_loop(
                         None,
                         steps_executed,
                         replan_count,
+                        compactions_triggered,
                         tokens_used,
+                        last_gateway_meta,
                         evidence,
                         trace,
                         state_history,
@@ -485,7 +529,9 @@ pub async fn run_agent_loop(
                         None,
                         steps_executed,
                         replan_count,
+                        compactions_triggered,
                         tokens_used,
+                        last_gateway_meta,
                         evidence,
                         trace,
                         state_history,
@@ -544,7 +590,9 @@ pub async fn run_agent_loop(
                         None,
                         steps_executed,
                         replan_count,
+                        compactions_triggered,
                         tokens_used,
+                        last_gateway_meta,
                         evidence,
                         trace,
                         state_history,
@@ -571,7 +619,9 @@ pub async fn run_agent_loop(
                 None,
                 steps_executed,
                 replan_count,
+                compactions_triggered,
                 tokens_used,
+                last_gateway_meta,
                 latest_evidence,
                 trace,
                 state_history,
@@ -780,7 +830,9 @@ impl ReportBuilder {
         pending_question: Option<String>,
         steps_executed: usize,
         replan_count: usize,
+        compactions_triggered: usize,
         tokens_used: u64,
+        last_gateway_meta: Option<GatewayResponseMeta>,
         verification_evidence: Vec<VerificationCheckEvidence>,
         mut trace: ExecutionTrace,
         mut state_history: Vec<TaskState>,
@@ -806,8 +858,10 @@ impl ReportBuilder {
             pending_question,
             steps_executed,
             replan_count,
+            compactions_triggered,
             tokens_used,
             elapsed_ms: self.started.elapsed().as_millis() as u64,
+            last_gateway_meta,
             selected_skills: self.selected_skills.clone(),
             verification_evidence,
             trace,
@@ -872,7 +926,10 @@ mod tests {
             TaskVerifier, VerificationCheckEvidence, VerificationContext, VerificationOutcome,
         },
         model::{
-            protocol::{AgentChatMessage, RawFunctionCall, RawToolCall, TokenUsage, ToolDefinition},
+            protocol::{
+                AgentChatMessage, GatewayResponseMeta, RawFunctionCall, RawToolCall, TokenUsage,
+                ToolDefinition,
+            },
             provider::{BoxFuture, EgressClass, EgressPolicy, ModelProvider, ProviderKind, ProviderTurn},
         },
     };
@@ -884,12 +941,14 @@ mod tests {
 
     struct MockProvider {
         turns: Mutex<VecDeque<ProviderTurn>>,
+        compactions: Mutex<usize>,
     }
 
     impl MockProvider {
         fn new(turns: Vec<ProviderTurn>) -> Self {
             Self {
                 turns: Mutex::new(turns.into()),
+                compactions: Mutex::new(0),
             }
         }
     }
@@ -916,7 +975,14 @@ mod tests {
                     content: Some("done".to_owned()),
                     tool_calls: vec![],
                     usage: None,
+                    meta: GatewayResponseMeta::default(),
                 }))
+            })
+        }
+        fn compact_session(&self) -> BoxFuture<'_, Result<bool>> {
+            Box::pin(async move {
+                *self.compactions.lock().unwrap() += 1;
+                Ok(true)
             })
         }
     }
@@ -1003,6 +1069,7 @@ mod tests {
                 completion_tokens: tokens / 2,
                 total_tokens: tokens,
             }),
+            meta: GatewayResponseMeta::default(),
         }
     }
 
@@ -1305,5 +1372,51 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report.final_state, TaskState::Partial);
+    }
+
+    #[tokio::test]
+    async fn triggers_proactive_compaction_when_context_tokens_reach_threshold() {
+        let mut high_ctx = tool_turn("task.complete", r#"{"summary":"Done."}"#, 40);
+        high_ctx.meta = GatewayResponseMeta {
+            context_tokens: Some(1400),
+            routed_model: Some("coder".to_owned()),
+            route_reason: Some("code_keyword".to_owned()),
+            ..GatewayResponseMeta::default()
+        };
+        let provider = MockProvider::new(vec![high_ctx]);
+        let mut gate = FixedGate(AuditDecision::ApprovedByUser);
+        let mut exec = MockExecutor {
+            fail_always: false,
+            executed: 0,
+        };
+        let verifier = SequenceVerifier::new(vec![ok_evidence("file_exists")]);
+        let mut clarifier = FixedClarifier(None);
+
+        let report = run_agent_loop(
+            "t-compact".into(),
+            "Run task",
+            vec![],
+            &[],
+            &provider,
+            &mut gate,
+            &mut exec,
+            &verifier,
+            &mut clarifier,
+            LoopBudget::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.final_state, TaskState::Verified);
+        assert_eq!(report.compactions_triggered, 1);
+        assert_eq!(*provider.compactions.lock().unwrap(), 1);
+        assert_eq!(
+            report
+                .last_gateway_meta
+                .as_ref()
+                .and_then(|m| m.routed_model.as_deref()),
+            Some("coder")
+        );
     }
 }

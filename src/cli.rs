@@ -211,19 +211,55 @@ pub async fn run() -> Result<()> {
                 let caps = voice::pipeline::detect_voice_capabilities();
                 println!("{}", serde_json::to_string_pretty(&caps)?);
             }
-            VoiceCommand::Speak { text } => {
+            VoiceCommand::Speak {
+                text,
+                output,
+                gateway_only,
+            } => {
                 let cfg = voice::status()?;
                 if !cfg.tts_enabled {
                     anyhow::bail!(
                         "Text-to-voice is disabled. Enable it with `forgeos voice enable-tts`."
                     );
                 }
-                let tts = voice::pipeline::LocalSystemTts;
-                let out = voice::pipeline::TextToSpeech::synthesize(&tts, &text).await?;
+                let settings = Settings::from_values(&cli.llama_url, &cli.model)?;
+                let gw_tts = voice::pipeline::GatewayTtsAdapter::new(
+                    settings.base_url,
+                    settings.api_key,
+                    output.clone(),
+                )?;
+                let out = match voice::pipeline::TextToSpeech::synthesize(&gw_tts, &text).await {
+                    Ok(out) => out,
+                    Err(gw_err) if !gateway_only && output.is_none() => {
+                        eprintln!(
+                            "Gateway TTS unavailable ({gw_err}); falling back to local TTS."
+                        );
+                        let local = voice::pipeline::LocalSystemTts;
+                        voice::pipeline::TextToSpeech::synthesize(&local, &text).await?
+                    }
+                    Err(gw_err) => return Err(gw_err),
+                };
                 println!(
-                    "Spoke {} character(s) via local backend '{}'.",
+                    "Spoke {} character(s) via '{}'.",
                     out.spoken_chars, out.backend
                 );
+            }
+            VoiceCommand::Transcribe { path, language } => {
+                let cfg = voice::status()?;
+                if !cfg.stt_enabled {
+                    anyhow::bail!(
+                        "Speech-to-text is disabled. Enable it with `forgeos voice enable-stt`."
+                    );
+                }
+                let settings = Settings::from_values(&cli.llama_url, &cli.model)?;
+                let audio = voice::pipeline::GatewaySttAdapter::load_wav_file(&path)?;
+                let stt = voice::pipeline::GatewaySttAdapter::new(
+                    settings.base_url,
+                    settings.api_key,
+                    language,
+                )?;
+                let transcript = voice::pipeline::SpeechToText::transcribe(&stt, audio).await?;
+                println!("{}", serde_json::to_string_pretty(&transcript)?);
             }
         },
         Command::Mcp { action } => match action {

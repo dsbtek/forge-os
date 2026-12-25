@@ -4,11 +4,15 @@ use anyhow::{bail, Context, Result};
 use reqwest::{Client, Url};
 use serde::Serialize;
 
-use crate::config::Settings;
+use crate::config::{GatewayIdentity, Settings};
 
 use super::protocol::{
-    AgentChatMessage, RawToolCall, TokenUsage, ToolChatRequest, ToolChatResponse, ToolDefinition,
+    AgentChatMessage, GatewayResponseMeta, RawToolCall, TokenUsage, ToolChatRequest,
+    ToolChatResponse, ToolDefinition,
 };
+
+const DEFAULT_AGENT_MAX_TOKENS: u32 = 384;
+pub const COMPACTION_CONTEXT_THRESHOLD: u32 = 1350;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +80,7 @@ pub struct ProviderTurn {
     pub content: Option<String>,
     pub tool_calls: Vec<RawToolCall>,
     pub usage: Option<TokenUsage>,
+    pub meta: GatewayResponseMeta,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -91,6 +96,11 @@ pub trait ModelProvider: Send + Sync {
         tools: &'a [ToolDefinition],
         egress_classes: &'a [EgressClass],
     ) -> BoxFuture<'a, Result<ProviderTurn>>;
+
+    /// Proactively compact an active gateway session when `X-Context-Tokens` approaches the 2048 ceiling.
+    fn compact_session(&self) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 pub struct OpenAiCompatibleProvider {
@@ -98,6 +108,7 @@ pub struct OpenAiCompatibleProvider {
     base_url: Url,
     model: String,
     api_key: Option<String>,
+    gateway: GatewayIdentity,
     kind: ProviderKind,
     egress_policy: EgressPolicy,
     provider_id: String,
@@ -120,10 +131,31 @@ impl OpenAiCompatibleProvider {
             base_url: settings.base_url,
             model: settings.model,
             api_key: settings.api_key,
+            gateway: settings.gateway,
             kind,
             egress_policy,
             provider_id,
         })
+    }
+
+    fn apply_gateway_headers(
+        &self,
+        mut request: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        request = request.header("X-Memory-Mode", self.gateway.memory_mode.as_header_str());
+        if let Some(app_id) = &self.gateway.app_id {
+            request = request.header("X-App-Id", app_id);
+        }
+        if let Some(user_id) = &self.gateway.user_id {
+            request = request.header("X-User-Id", user_id);
+        }
+        if let Some(session_id) = &self.gateway.session_id {
+            request = request.header("X-Session-Id", session_id);
+        }
+        if let Some(ttl) = self.gateway.session_ttl_hours {
+            request = request.header("X-Session-TTL-Hours", ttl.to_string());
+        }
+        request
     }
 
     fn endpoint(&self, path: &str) -> Result<Url> {
@@ -168,16 +200,12 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 tools: tools.to_vec(),
                 tool_choice: if tools.is_empty() { None } else { Some("auto") },
                 temperature: 0.1,
+                max_tokens: Some(DEFAULT_AGENT_MAX_TOKENS),
                 stream: false,
             };
             let url = self.endpoint("v1/chat/completions")?;
-            let response = self
-                .authorize(
-                    self.client
-                        .post(url)
-                        .header("X-Memory-Mode", "off")
-                        .json(&request),
-                )
+            let req = self.apply_gateway_headers(self.authorize(self.client.post(url).json(&request)));
+            let response = req
                 .send()
                 .await
                 .context("Could not reach the configured model provider")?;
@@ -193,6 +221,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                     self.provider_id
                 );
             }
+            let mut meta = extract_gateway_meta(response.headers());
             let parsed: ToolChatResponse = response
                 .json()
                 .await
@@ -202,12 +231,59 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 .into_iter()
                 .next()
                 .context("Model provider returned no choices")?;
+            meta.finish_reason = choice.finish_reason;
             Ok(ProviderTurn {
                 content: choice.message.content,
                 tool_calls: choice.message.tool_calls,
                 usage: parsed.usage,
+                meta,
             })
         })
+    }
+
+    fn compact_session(&self) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let (Some(session_id), Some(user_id)) =
+                (&self.gateway.session_id, &self.gateway.user_id)
+            else {
+                return Ok(false);
+            };
+            if !session_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Ok(false);
+            }
+            let url = self.endpoint(&format!("v1/sessions/{session_id}/compact"))?;
+            let mut req = self.authorize(self.client.post(url).header("X-User-Id", user_id));
+            if let Some(app_id) = &self.gateway.app_id {
+                req = req.header("X-App-Id", app_id);
+            }
+            let resp = req
+                .send()
+                .await
+                .context("Could not reach gateway session compaction endpoint")?;
+            Ok(resp.status().is_success())
+        })
+    }
+}
+
+pub fn extract_gateway_meta(headers: &reqwest::header::HeaderMap) -> GatewayResponseMeta {
+    let header_str = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    GatewayResponseMeta {
+        context_tokens: header_str("x-context-tokens").and_then(|s| s.parse().ok()),
+        memories_recalled: header_str("x-memories-recalled").and_then(|s| s.parse().ok()),
+        routed_model: header_str("x-routed-model"),
+        route_reason: header_str("x-route-reason"),
+        router_prep_ms: header_str("x-router-prep-ms").and_then(|s| s.parse().ok()),
+        finish_reason: None,
     }
 }
 
@@ -224,9 +300,14 @@ pub fn classify_endpoint(url: &Url) -> ProviderKind {
 
 #[cfg(test)]
 mod tests {
-    use reqwest::Url;
+    use reqwest::{
+        header::{HeaderMap, HeaderValue},
+        Url,
+    };
 
-    use super::{classify_endpoint, EgressClass, EgressPolicy, ProviderKind};
+    use super::{
+        classify_endpoint, extract_gateway_meta, EgressClass, EgressPolicy, ProviderKind,
+    };
 
     #[test]
     fn classifies_loopback_vs_cloud_endpoints() {
@@ -268,5 +349,22 @@ mod tests {
         assert!(opt_in
             .check(ProviderKind::CloudRemote, &[EgressClass::Screenshot])
             .is_err());
+    }
+
+    #[test]
+    fn extracts_gateway_routing_and_context_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-context-tokens", HeaderValue::from_static("1420"));
+        headers.insert("x-memories-recalled", HeaderValue::from_static("3"));
+        headers.insert("x-routed-model", HeaderValue::from_static("coder"));
+        headers.insert("x-route-reason", HeaderValue::from_static("code_keyword"));
+        headers.insert("x-router-prep-ms", HeaderValue::from_static("14"));
+
+        let meta = extract_gateway_meta(&headers);
+        assert_eq!(meta.context_tokens, Some(1420));
+        assert_eq!(meta.memories_recalled, Some(3));
+        assert_eq!(meta.routed_model.as_deref(), Some("coder"));
+        assert_eq!(meta.route_reason.as_deref(), Some("code_keyword"));
+        assert_eq!(meta.router_prep_ms, Some(14));
     }
 }
