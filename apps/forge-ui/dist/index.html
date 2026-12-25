@@ -154,6 +154,11 @@
 
       <!-- SETTINGS -->
       <section id="tab-settings" class="tab-panel" role="tabpanel" hidden>
+        <div class="card" style="margin-bottom: 18px;">
+          <h2>Voice Settings</h2>
+          <p class="small muted">Voice permissions are independent of desktop action policies. No raw audio is retained by default.</p>
+          <div id="voice-settings-list" class="list-stack"></div>
+        </div>
         <div class="card">
           <h2>Tool Policies (tool-policy.json)</h2>
           <p class="small muted">Policies are enforced in Rust runtime code. Modify via <code>forgeos policy set &lt;tool&gt; &lt;mode&gt;</code>.</p>

@@ -123,6 +123,21 @@ function render() {
     platform: snap.platform,
   }, null, 2);
 
+  // Voice settings toggles
+  const vc = snap.voice?.config;
+  if (vc) {
+    const toggleRow = (label, field, enabled) => `<div class="list-item"><div class="row-between">
+      <span><strong>${label}</strong> <span class="badge ${enabled ? 'badge-ok' : 'badge-muted'}">${enabled ? 'enabled' : 'disabled'}</span></span>
+      <button class="btn ${enabled ? 'btn-secondary' : 'btn-primary'}" data-voice-field="${field}" data-voice-val="${!enabled}">${enabled ? 'Disable' : 'Enable'}</button>
+    </div></div>`;
+    document.getElementById('voice-settings-list').innerHTML = [
+      toggleRow('Speech-to-Text (STT)', 'stt_enabled', vc.stt_enabled),
+      toggleRow('Text-to-Speech (TTS)', 'tts_enabled', vc.tts_enabled),
+      toggleRow(`Wake Word ("${escapeHtml(vc.wake_phrase)}")`, 'wake_enabled', vc.wake_enabled),
+      toggleRow('Microphone Mute', 'muted', vc.muted),
+    ].join('');
+  }
+
   // Policies
   document.getElementById('policies-list').innerHTML = (snap.policies || []).map((p) => {
     const cls = p.mode === 'disabled' ? 'badge-muted' : p.mode === 'ask' ? 'badge-warn' : 'badge-ok';
@@ -212,6 +227,13 @@ document.body.addEventListener('click', async (e) => {
   const cancelId = e.target.dataset?.cancel;
   if (cancelId) {
     await api('task.cancel', { task_id: cancelId });
+    await refresh();
+    return;
+  }
+  const voiceField = e.target.dataset?.voiceField;
+  if (voiceField) {
+    const val = e.target.dataset.voiceVal === 'true';
+    await api('voice.config.set', { [voiceField]: val });
     await refresh();
   }
 });

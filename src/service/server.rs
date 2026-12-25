@@ -42,7 +42,8 @@ use crate::{
 use super::protocol::{
     constant_time_eq, parse_request_line, write_fresh_auth_token, ApprovalAction, IpcRequest,
     IpcRequestKind, IpcResponse, MemorySearchPayload, TaskApprovePayload, TaskCancelPayload,
-    TaskStatusPayload, TaskSubmitPayload, IPC_PROTOCOL_VERSION, MAX_IPC_MESSAGE_BYTES,
+    TaskStatusPayload, TaskSubmitPayload, VoiceConfigSetPayload, IPC_PROTOCOL_VERSION,
+    MAX_IPC_MESSAGE_BYTES,
 };
 
 const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -354,6 +355,43 @@ impl ServiceState {
                         "capabilities": caps,
                     }),
                 )
+            }
+            IpcRequestKind::VoiceConfigSet => {
+                let payload: VoiceConfigSetPayload = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return IpcResponse::err(
+                            req.request_id,
+                            format!("Invalid voice.config.set payload: {err}"),
+                        );
+                    }
+                };
+                if let Some(v) = payload.stt_enabled {
+                    if let Err(err) = voice::set_stt_enabled(v) {
+                        return IpcResponse::err(req.request_id, err.to_string());
+                    }
+                }
+                if let Some(v) = payload.tts_enabled {
+                    if let Err(err) = voice::set_tts_enabled(v) {
+                        return IpcResponse::err(req.request_id, err.to_string());
+                    }
+                }
+                if let Some(v) = payload.wake_enabled {
+                    if let Err(err) = voice::set_wake_enabled(v) {
+                        return IpcResponse::err(req.request_id, err.to_string());
+                    }
+                }
+                if let Some(v) = payload.muted {
+                    if let Err(err) = voice::set_muted(v) {
+                        return IpcResponse::err(req.request_id, err.to_string());
+                    }
+                    let mut vm = self.voice_session.lock().unwrap();
+                    vm.set_muted(v);
+                }
+                match voice::status() {
+                    Ok(cfg) => IpcResponse::ok(req.request_id, json!({ "config": cfg })),
+                    Err(err) => IpcResponse::err(req.request_id, err.to_string()),
+                }
             }
             IpcRequestKind::DashboardSnapshot => {
                 let tasks = self.tasks.lock().unwrap();

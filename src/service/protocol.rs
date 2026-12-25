@@ -37,6 +37,8 @@ pub enum IpcRequestKind {
     VoiceSessionStop,
     #[serde(rename = "voice.status")]
     VoiceStatus,
+    #[serde(rename = "voice.config.set")]
+    VoiceConfigSet,
     #[serde(rename = "dashboard.snapshot")]
     DashboardSnapshot,
     #[serde(rename = "service.shutdown")]
@@ -130,6 +132,19 @@ pub enum ApprovalAction {
     Approve,
     Deny,
     Cancel,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceConfigSetPayload {
+    #[serde(default)]
+    pub stt_enabled: Option<bool>,
+    #[serde(default)]
+    pub tts_enabled: Option<bool>,
+    #[serde(default)]
+    pub wake_enabled: Option<bool>,
+    #[serde(default)]
+    pub muted: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
