@@ -77,8 +77,6 @@ pub async fn run_agent_loop(
     let mut steps_executed: usize = 0;
     let mut invalid_calls: usize = 0;
     let mut replan_count: usize = 0;
-    let mut compactions_triggered: usize = 0;
-    let mut last_gateway_meta: Option<GatewayResponseMeta> = None;
     let mut consecutive_errors: usize = 0;
     let mut egress_classes = vec![EgressClass::TaskText];
 
@@ -112,6 +110,8 @@ pub async fn run_agent_loop(
         provider_id: provider.provider_id().to_owned(),
         started,
         selected_skills,
+        compactions_triggered: 0,
+        last_gateway_meta: None,
     };
 
     loop {
@@ -136,9 +136,7 @@ pub async fn run_agent_loop(
                 None,
                 steps_executed,
                 replan_count,
-                compactions_triggered,
                 tokens_used,
-                last_gateway_meta,
                 latest_evidence,
                 trace,
                 state_history,
@@ -167,9 +165,7 @@ pub async fn run_agent_loop(
                 None,
                 steps_executed,
                 replan_count,
-                compactions_triggered,
                 tokens_used,
-                last_gateway_meta,
                 latest_evidence,
                 trace,
                 state_history,
@@ -198,9 +194,7 @@ pub async fn run_agent_loop(
                 None,
                 steps_executed,
                 replan_count,
-                compactions_triggered,
                 tokens_used,
-                last_gateway_meta,
                 latest_evidence,
                 trace,
                 state_history,
@@ -229,9 +223,7 @@ pub async fn run_agent_loop(
                 None,
                 steps_executed,
                 replan_count,
-                compactions_triggered,
                 tokens_used,
-                last_gateway_meta,
                 latest_evidence,
                 trace,
                 state_history,
@@ -295,7 +287,7 @@ pub async fn run_agent_loop(
                 .is_some_and(|ctx| ctx >= COMPACTION_CONTEXT_THRESHOLD)
             {
                 if let Ok(true) = provider.compact_session().await {
-                    compactions_triggered += 1;
+                    report_ctx.compactions_triggered += 1;
                     trace.record(
                         LifecycleStage::Plan,
                         StageStatus::Ok,
@@ -305,7 +297,7 @@ pub async fn run_agent_loop(
                     );
                 }
             }
-            last_gateway_meta = Some(turn.meta.clone());
+            report_ctx.last_gateway_meta = Some(turn.meta.clone());
         }
 
         // Handle model stopping without tool calls via the independent Verifying stage.
@@ -331,9 +323,7 @@ pub async fn run_agent_loop(
                         None,
                         steps_executed,
                         replan_count,
-                        compactions_triggered,
                         tokens_used,
-                        last_gateway_meta,
                         evidence,
                         trace,
                         state_history,
@@ -390,9 +380,7 @@ pub async fn run_agent_loop(
                         None,
                         steps_executed,
                         replan_count,
-                        compactions_triggered,
                         tokens_used,
-                        last_gateway_meta,
                         evidence,
                         trace,
                         state_history,
@@ -529,9 +517,7 @@ pub async fn run_agent_loop(
                         None,
                         steps_executed,
                         replan_count,
-                        compactions_triggered,
                         tokens_used,
-                        last_gateway_meta,
                         evidence,
                         trace,
                         state_history,
@@ -590,9 +576,7 @@ pub async fn run_agent_loop(
                         None,
                         steps_executed,
                         replan_count,
-                        compactions_triggered,
                         tokens_used,
-                        last_gateway_meta,
                         evidence,
                         trace,
                         state_history,
@@ -619,9 +603,7 @@ pub async fn run_agent_loop(
                 None,
                 steps_executed,
                 replan_count,
-                compactions_triggered,
                 tokens_used,
-                last_gateway_meta,
                 latest_evidence,
                 trace,
                 state_history,
@@ -818,6 +800,8 @@ struct ReportBuilder {
     provider_id: String,
     started: Instant,
     selected_skills: Vec<String>,
+    compactions_triggered: usize,
+    last_gateway_meta: Option<GatewayResponseMeta>,
 }
 
 impl ReportBuilder {
@@ -830,9 +814,7 @@ impl ReportBuilder {
         pending_question: Option<String>,
         steps_executed: usize,
         replan_count: usize,
-        compactions_triggered: usize,
         tokens_used: u64,
-        last_gateway_meta: Option<GatewayResponseMeta>,
         verification_evidence: Vec<VerificationCheckEvidence>,
         mut trace: ExecutionTrace,
         mut state_history: Vec<TaskState>,
@@ -858,10 +840,10 @@ impl ReportBuilder {
             pending_question,
             steps_executed,
             replan_count,
-            compactions_triggered,
+            compactions_triggered: self.compactions_triggered,
             tokens_used,
             elapsed_ms: self.started.elapsed().as_millis() as u64,
-            last_gateway_meta,
+            last_gateway_meta: self.last_gateway_meta.clone(),
             selected_skills: self.selected_skills.clone(),
             verification_evidence,
             trace,
