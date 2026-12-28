@@ -391,10 +391,12 @@ pub fn record_ephemeral_wav_with_level(
     }
 
     // Send SIGINT so pw-record / arecord cleanly flushes the WAV header before exiting.
+    // Use `/bin/sh -c "kill -INT ..."` so it relies on the POSIX shell builtin rather than
+    // an external `kill` binary (which may be absent in minimal container images).
     #[cfg(unix)]
     if matches!(child.try_wait(), Ok(None)) {
-        let _ = Command::new("kill")
-            .args(["-INT", &pid.to_string()])
+        let _ = Command::new("/bin/sh")
+            .args(["-c", &format!("kill -INT {pid}")])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
