@@ -2,10 +2,10 @@
 
 use std::{
     fs,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -74,13 +74,14 @@ pub enum VoiceSessionState {
 
 /// Accessible ambient overlay projection (TDD §4.2 & §5.2).
 /// Colour is never the sole status signal: every state carries an explicit text label and controls.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AmbientOverlayState {
     pub state: VoiceSessionState,
     pub label: &'static str,
     pub accent_hex: &'static str,
     pub mic_active: bool,
     pub muted: bool,
+    pub audio_level: f32,
     pub text_fallback_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
@@ -175,6 +176,10 @@ impl VoiceSessionMachine {
     }
 
     pub fn overlay_state(&self) -> AmbientOverlayState {
+        self.overlay_state_with_level(0.0)
+    }
+
+    pub fn overlay_state_with_level(&self, raw_audio_level: f32) -> AmbientOverlayState {
         let (label, accent_hex, mic_active, controls) = match self.state {
             VoiceSessionState::Idle => (
                 "Idle",
@@ -229,12 +234,19 @@ impl VoiceSessionMachine {
             ),
             VoiceSessionState::Cancelled => ("Cancelled", "#F59E0B", false, vec!["dismiss"]),
         };
+        let active_mic = mic_active && !self.muted;
+        let clamped_level = if active_mic && raw_audio_level.is_finite() {
+            raw_audio_level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         AmbientOverlayState {
             state: self.state,
             label,
             accent_hex,
-            mic_active: mic_active && !self.muted,
+            mic_active: active_mic,
             muted: self.muted,
+            audio_level: clamped_level,
             text_fallback_available: true,
             transcript: self.transcript.clone(),
             assistant_reply: self.assistant_reply.clone(),
@@ -277,10 +289,61 @@ pub fn detect_voice_capabilities() -> VoiceCapabilities {
     }
 }
 
+/// Compute a normalized RMS amplitude in `0.0..=1.0` from little-endian signed 16-bit PCM bytes.
+/// Used transiently for live voice-reactive overlay animations; no audio samples are retained.
+pub fn compute_pcm_rms_normalized(pcm_s16le: &[u8]) -> f32 {
+    let sample_count = pcm_s16le.len() / 2;
+    if sample_count == 0 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    for chunk in pcm_s16le.chunks_exact(2) {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+        sum_sq += sample * sample;
+    }
+    let rms = (sum_sq / sample_count as f64).sqrt();
+    // Apply gentle perceptual gain so normal speech fills 0.2..0.9 cleanly.
+    ((rms * 3.2) as f32).clamp(0.0, 1.0)
+}
+
+fn read_wav_tail_rms(path: &Path) -> f32 {
+    const TAIL_BYTES: usize = 1600; // ~50 ms of 16 kHz mono s16le
+    let Ok(mut file) = fs::File::open(path) else {
+        return 0.0;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return 0.0;
+    };
+    if len <= 44 {
+        return 0.0;
+    }
+    let pcm_len = (len - 44) as usize;
+    let to_read = pcm_len.min(TAIL_BYTES);
+    let start = len - to_read as u64;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return 0.0;
+    }
+    let mut buf = vec![0u8; to_read];
+    if file.read_exact(&mut buf).is_err() {
+        return 0.0;
+    }
+    compute_pcm_rms_normalized(&buf)
+}
+
 /// Record a bounded ephemeral mono 16kHz WAV clip from the local microphone using `pw-record` or `arecord`.
 /// Stops early when `stop_flag` becomes true and immediately deletes the temporary file from disk
 /// so no raw audio is retained by default.
 pub fn record_ephemeral_wav(max_duration: Duration, stop_flag: &AtomicBool) -> Result<AudioInput> {
+    record_ephemeral_wav_with_level(max_duration, stop_flag, None)
+}
+
+/// Same as `record_ephemeral_wav`, while optionally publishing transient smoothed RMS amplitude
+/// (`0.0..=1.0` stored as `f32::to_bits()`) into `audio_level_out` for voice-reactive UI feedback.
+pub fn record_ephemeral_wav_with_level(
+    max_duration: Duration,
+    stop_flag: &AtomicBool,
+    audio_level_out: Option<&AtomicU32>,
+) -> Result<AudioInput> {
     let Some(recorder) = first_on_path(&["pw-record", "arecord"]) else {
         bail!("No local microphone recorder (`pw-record` or `arecord`) found on PATH");
     };
@@ -317,7 +380,14 @@ pub fn record_ephemeral_wav(max_duration: Duration, stop_flag: &AtomicBool) -> R
         if let Ok(Some(_)) = child.try_wait() {
             break;
         }
+        if let Some(level_atom) = audio_level_out {
+            let level = read_wav_tail_rms(&tmp_path);
+            level_atom.store(level.to_bits(), Ordering::Relaxed);
+        }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(level_atom) = audio_level_out {
+        level_atom.store(0.0f32.to_bits(), Ordering::Relaxed);
     }
 
     // Send SIGINT so pw-record / arecord cleanly flushes the WAV header before exiting.
@@ -684,8 +754,23 @@ fn gateway_endpoint(base_url: &Url, path: &str) -> Url {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_stt_multipart_body, match_wake_phrase, VoiceSessionMachine, VoiceSessionState,
+        build_stt_multipart_body, compute_pcm_rms_normalized, match_wake_phrase,
+        VoiceSessionMachine, VoiceSessionState,
     };
+
+    #[test]
+    fn computes_normalized_pcm_rms_for_silence_and_speech() {
+        let silence = vec![0u8; 320];
+        assert_eq!(compute_pcm_rms_normalized(&silence), 0.0);
+
+        let mut loud = Vec::with_capacity(320);
+        for i in 0..160 {
+            let sample = ((i as f32 * 0.25).sin() * 14_000.0) as i16;
+            loud.extend_from_slice(&sample.to_le_bytes());
+        }
+        let rms = compute_pcm_rms_normalized(&loud);
+        assert!(rms > 0.3 && rms <= 1.0, "expected rms in (0.3, 1.0], got {rms}");
+    }
 
     #[test]
     fn matches_wake_phrase_case_and_punctuation_insensitively() {

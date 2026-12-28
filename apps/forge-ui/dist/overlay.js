@@ -3,6 +3,27 @@ const overlayState = {
   lastTranscript: null,
   activeApprovalTaskId: null,
   activeCancelTaskId: null,
+  effectiveState: 'idle',
+  audioLevel: 0,
+  displayLevel: 0,
+  phase: 0,
+  rafId: null,
+  reducedMotion: window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+};
+
+const PALETTES = {
+  idle: [[90, 115, 158], [56, 89, 140], [76, 87, 143], [51, 112, 148]],
+  wake_detected: [[14, 165, 255], [99, 102, 241], [168, 85, 247], [45, 212, 191]],
+  listening: [[14, 165, 255], [99, 102, 241], [168, 85, 247], [45, 212, 191]],
+  transcribing: [[14, 165, 255], [64, 143, 250], [128, 107, 245], [45, 212, 191]],
+  planning: [[99, 102, 241], [168, 85, 247], [56, 140, 250], [140, 92, 245]],
+  verifying: [[99, 102, 241], [45, 212, 191], [148, 92, 245], [14, 165, 255]],
+  executing: [[14, 165, 255], [45, 212, 191], [99, 102, 241], [14, 199, 242]],
+  speaking: [[14, 165, 255], [45, 212, 191], [168, 85, 247], [99, 102, 241]],
+  awaiting_approval: [[245, 158, 11], [251, 191, 36], [234, 115, 20], [250, 173, 51]],
+  complete: [[16, 185, 129], [45, 212, 191], [14, 165, 217], [31, 199, 148]],
+  error: [[239, 68, 68], [251, 113, 133], [220, 46, 76], [242, 89, 64]],
+  cancelled: [[245, 158, 11], [191, 133, 56], [217, 128, 31], [153, 117, 71]],
 };
 
 async function ipc(kind, payload = {}) {
@@ -16,19 +37,130 @@ async function ipc(kind, payload = {}) {
   return data.data;
 }
 
-function stateGlyph(s) {
-  switch (s) {
-    case 'listening': return 'MIC';
-    case 'transcribing': return '...';
-    case 'planning': return 'PLN';
-    case 'verifying': return 'CHK';
-    case 'executing': return 'RUN';
-    case 'awaiting_approval': return '!';
-    case 'speaking': return 'SPK';
-    case 'complete': return 'OK';
-    case 'error': return 'ERR';
-    case 'cancelled': return 'X';
-    default: return 'F';
+function drawSiriOrb() {
+  const canvas = document.getElementById('siri-orb');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const h = canvas.height;
+  const cx = w / 2;
+  const cy = h / 2;
+  const st = overlayState.effectiveState;
+  const active = !['idle', 'complete', 'cancelled', 'error'].includes(st);
+  const palette = PALETTES[st] || PALETTES.idle;
+  const t = overlayState.reducedMotion ? 0 : overlayState.phase;
+  const level = Math.max(0, Math.min(1, overlayState.displayLevel));
+
+  ctx.clearRect(0, 0, w, h);
+
+  const pulse = active ? 0.14 * level + 0.04 * Math.sin(t * 2.2) : 0;
+  const baseR = w * (0.36 + 0.05 * pulse);
+
+  // Outer glow halo
+  const [r0, g0, b0] = palette[0];
+  const haloR = w * (0.48 + 0.02 * level);
+  const halo = ctx.createRadialGradient(cx, cy, baseR * 0.55, cx, cy, haloR);
+  halo.addColorStop(0, `rgba(${r0},${g0},${b0},${active ? 0.34 + 0.25 * level : 0.16})`);
+  halo.addColorStop(1, `rgba(${r0},${g0},${b0},0)`);
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(cx, cy, haloR, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Clipped glass sphere
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, baseR, 0, Math.PI * 2);
+  ctx.clip();
+
+  const core = ctx.createRadialGradient(cx - baseR * 0.25, cy - baseR * 0.25, 3, cx, cy, baseR);
+  core.addColorStop(0, 'rgba(28, 43, 76, 0.96)');
+  core.addColorStop(1, 'rgba(8, 13, 28, 0.98)');
+  ctx.fillStyle = core;
+  ctx.fillRect(0, 0, w, h);
+
+  // Additive rotating Siri fluid petals
+  ctx.globalCompositeOperation = 'lighter';
+  const orbitScale = baseR * (active ? 0.26 + 0.16 * level : 0.16);
+  const blobR = baseR * (active ? 0.76 + 0.18 * level : 0.64);
+  palette.forEach(([pr, pg, pb], idx) => {
+    const ang = t * (1.1 + idx * 0.35) + idx * (Math.PI / 2);
+    const ox = cx + Math.cos(ang) * orbitScale * (idx % 2 === 0 ? 1 : 0.8);
+    const oy = cy + Math.sin(ang * 1.15) * orbitScale;
+    const peak = active ? 0.62 + 0.24 * level : 0.34;
+    const g = ctx.createRadialGradient(ox, oy, 2, ox, oy, blobR);
+    g.addColorStop(0, `rgba(${pr},${pg},${pb},${peak})`);
+    g.addColorStop(0.55, `rgba(${pr},${pg},${pb},${peak * 0.42})`);
+    g.addColorStop(1, `rgba(${pr},${pg},${pb},0)`);
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(ox, oy, blobR, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  // Integrated subtle sine-wave shimmer ribbon
+  if (['listening', 'speaking', 'wake_detected', 'transcribing'].includes(st)) {
+    const amp = baseR * (0.14 + 0.34 * (st === 'listening' ? level : 0.35 + 0.25 * Math.abs(Math.sin(t * 2.4))));
+    const waves = [
+      { color: 'rgba(140, 235, 255, 0.78)', freq: 2.2, speed: 3.6, width: 3.5 },
+      { color: 'rgba(194, 143, 255, 0.55)', freq: 3.1, speed: -2.9, width: 2.4 },
+    ];
+    waves.forEach((wave, wi) => {
+      ctx.strokeStyle = wave.color;
+      ctx.lineWidth = wave.width;
+      ctx.beginPath();
+      const steps = 32;
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps;
+        const x = cx - baseR + u * 2 * baseR;
+        const env = Math.pow(Math.sin(u * Math.PI), 1.5);
+        const y = cy + Math.sin(u * Math.PI * wave.freq + t * wave.speed + wi) * amp * env;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    });
+  }
+
+  // Specular glass highlight
+  ctx.globalCompositeOperation = 'source-over';
+  const spec = ctx.createRadialGradient(
+    cx - baseR * 0.32, cy - baseR * 0.36, 2,
+    cx - baseR * 0.28, cy - baseR * 0.28, baseR * 0.65
+  );
+  spec.addColorStop(0, 'rgba(255,255,255,0.42)');
+  spec.addColorStop(0.5, 'rgba(255,255,255,0.08)');
+  spec.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = spec;
+  ctx.fillRect(0, 0, w, h);
+  ctx.restore();
+
+  // Luminous rim
+  ctx.strokeStyle = `rgba(${r0},${g0},${b0},${active ? 0.75 : 0.35})`;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, baseR, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+function startOrStopAnimation() {
+  const active = !['idle', 'complete', 'cancelled', 'error'].includes(overlayState.effectiveState);
+  if (!active || overlayState.reducedMotion) {
+    if (overlayState.rafId !== null) {
+      cancelAnimationFrame(overlayState.rafId);
+      overlayState.rafId = null;
+    }
+    drawSiriOrb();
+    return;
+  }
+  if (overlayState.rafId === null) {
+    const tick = () => {
+      overlayState.displayLevel += (overlayState.audioLevel - overlayState.displayLevel) * 0.3;
+      overlayState.phase += 0.045;
+      drawSiriOrb();
+      overlayState.rafId = requestAnimationFrame(tick);
+    };
+    overlayState.rafId = requestAnimationFrame(tick);
   }
 }
 
@@ -59,7 +191,9 @@ function deriveEffectiveState(snap) {
     label: 'Idle',
     mic_active: false,
     muted: false,
+    audio_level: 0,
     transcript: null,
+    assistant_reply: null,
   };
   const tasks = snap.tasks || [];
   const activeTask = [...tasks]
@@ -74,6 +208,7 @@ function deriveEffectiveState(snap) {
       detail: `${pendingApprovalTask.task_id}: ${pendingApprovalTask.pending_approval.summary}`,
       micActive: voiceOverlay.mic_active,
       muted: voiceOverlay.muted,
+      audioLevel: Number(voiceOverlay.audio_level || 0),
       approvalTask: pendingApprovalTask,
       activeTask: pendingApprovalTask,
       transcript: voiceOverlay.transcript,
@@ -87,12 +222,13 @@ function deriveEffectiveState(snap) {
       detail: voiceOverlay.assistant_reply
         ? voiceOverlay.assistant_reply
         : voiceOverlay.transcript
-          ? `Transcript: "${voiceOverlay.transcript}"`
+          ? `"${voiceOverlay.transcript}"`
           : voiceOverlay.mic_active
-            ? 'Microphone active — click Stop or press Escape to end capture.'
-            : `Voice session: ${voiceOverlay.label}`,
+            ? 'Listening...'
+            : `${voiceOverlay.label}...`,
       micActive: voiceOverlay.mic_active,
       muted: voiceOverlay.muted,
+      audioLevel: Number(voiceOverlay.audio_level || 0),
       approvalTask: null,
       activeTask,
       transcript: voiceOverlay.transcript,
@@ -101,33 +237,28 @@ function deriveEffectiveState(snap) {
 
   if (activeTask) {
     const taskState = activeTask.state === 'selecting_skills' ? 'planning' : activeTask.state;
-    const labels = {
-      planning: 'Thinking',
-      executing: 'Executing',
-      verifying: 'Verifying',
-    };
+    const labels = { planning: 'Thinking', executing: 'Executing', verifying: 'Verifying' };
     return {
       state: taskState,
       label: labels[taskState] || taskState,
-      detail: `Task ${activeTask.task_id} (${activeTask.state})`,
+      detail: `${labels[taskState] || taskState}... (${activeTask.task_id})`,
       micActive: false,
       muted: voiceOverlay.muted,
+      audioLevel: 0,
       approvalTask: null,
       activeTask,
       transcript: voiceOverlay.transcript,
     };
   }
 
-  const lastTask = tasks.length ? tasks[tasks.length - 1] : null;
   const wakePhrase = snap.voice?.config?.wake_phrase || 'Hey Forge';
   return {
     state: 'idle',
     label: 'Idle',
-    detail: lastTask
-      ? `Last: ${lastTask.task_id} (${lastTask.state})`
-      : `Say "${wakePhrase}", press Speak, or type a task.`,
+    detail: `Say "${wakePhrase}" or tap orb`,
     micActive: false,
     muted: Boolean(voiceOverlay.muted || snap.voice?.config?.muted),
+    audioLevel: 0,
     approvalTask: null,
     activeTask: null,
     transcript: voiceOverlay.transcript,
@@ -139,9 +270,11 @@ function renderOverlay() {
   if (!snap) return;
 
   const eff = deriveEffectiveState(snap);
+  overlayState.effectiveState = eff.state;
+  overlayState.audioLevel = eff.audioLevel;
+
   const shell = document.getElementById('overlay-shell');
   shell.dataset.state = eff.state;
-  document.getElementById('orb-core').textContent = stateGlyph(eff.state);
   document.getElementById('state-chip').textContent = eff.label;
   document.getElementById('status-detail').textContent = eff.detail;
 
@@ -149,10 +282,8 @@ function renderOverlay() {
   micEl.textContent = eff.muted ? 'Mic muted' : eff.micActive ? 'Mic active' : 'Mic off';
 
   const speakBtn = document.getElementById('speak-btn');
-  const isListening = eff.state === 'listening' || eff.state === 'wake_detected';
-  const isTranscribing = eff.state === 'transcribing';
-  speakBtn.textContent = isListening ? 'Stop Mic' : isTranscribing ? 'Cancel STT' : 'Speak';
-  speakBtn.setAttribute('aria-pressed', String(isListening || isTranscribing));
+  const isActiveVoice = ['listening', 'wake_detected', 'transcribing'].includes(eff.state);
+  speakBtn.setAttribute('aria-pressed', String(isActiveVoice));
 
   const muteBtn = document.getElementById('mute-btn');
   muteBtn.textContent = eff.muted ? 'Unmute' : 'Mute';
@@ -176,11 +307,13 @@ function renderOverlay() {
     approvalPanel.hidden = true;
   }
 
-  if (eff.transcript && eff.transcript !== overlayState.lastTranscript) {
+  if (eff.transcript && eff.transcript !== overlayState.lastTranscript && eff.state === 'complete') {
     overlayState.lastTranscript = eff.transcript;
     showInputForm(eff.transcript);
     setFeedback('Transcript ready — edit or press Send.');
   }
+
+  startOrStopAnimation();
 }
 
 async function pollSnapshot() {
@@ -188,10 +321,15 @@ async function pollSnapshot() {
     overlayState.snapshot = await ipc('dashboard.snapshot');
     renderOverlay();
   } catch (err) {
+    overlayState.effectiveState = 'error';
+    overlayState.audioLevel = 0;
     document.getElementById('overlay-shell').dataset.state = 'error';
     document.getElementById('state-chip').textContent = 'Disconnected';
     document.getElementById('status-detail').textContent = err.message;
+    startOrStopAnimation();
   }
+  const delay = overlayState.effectiveState === 'idle' ? 900 : 150;
+  setTimeout(pollSnapshot, delay);
 }
 
 document.getElementById('speak-btn').addEventListener('click', async () => {
@@ -204,7 +342,6 @@ document.getElementById('speak-btn').addEventListener('click', async () => {
       renderOverlay();
     }
     setFeedback(`Voice: ${res.overlay.label}`);
-    await pollSnapshot();
   } catch (err) {
     setFeedback(`Voice unavailable: ${err.message}`);
   }
@@ -217,7 +354,6 @@ document.getElementById('mute-btn').addEventListener('click', async () => {
   try {
     await ipc('voice.config.set', { muted: !currentlyMuted });
     setFeedback(!currentlyMuted ? 'Microphone muted.' : 'Microphone unmuted.');
-    await pollSnapshot();
   } catch (err) {
     setFeedback(`Mute toggle failed: ${err.message}`);
   }
@@ -225,11 +361,8 @@ document.getElementById('mute-btn').addEventListener('click', async () => {
 
 document.getElementById('type-btn').addEventListener('click', () => {
   const form = document.getElementById('overlay-form');
-  if (form.hidden) {
-    showInputForm();
-  } else {
-    hideInputForm();
-  }
+  if (form.hidden) showInputForm();
+  else hideInputForm();
 });
 
 document.getElementById('hide-input-btn').addEventListener('click', hideInputForm);
@@ -244,7 +377,6 @@ document.getElementById('overlay-form').addEventListener('submit', async (e) => 
     input.value = '';
     hideInputForm();
     setFeedback(`Submitted ${res.task_id}`);
-    await pollSnapshot();
   } catch (err) {
     setFeedback(`Error: ${err.message}`);
   }
@@ -257,7 +389,6 @@ async function stopOrCancel() {
       await ipc('task.cancel', { task_id: overlayState.activeCancelTaskId });
     }
     setFeedback('Stopped.');
-    await pollSnapshot();
   } catch (err) {
     setFeedback(`Stop failed: ${err.message}`);
   }
@@ -268,12 +399,8 @@ document.getElementById('stop-btn').addEventListener('click', stopOrCancel);
 async function decideApproval(decision) {
   if (!overlayState.activeApprovalTaskId) return;
   try {
-    await ipc('task.approve', {
-      task_id: overlayState.activeApprovalTaskId,
-      decision,
-    });
+    await ipc('task.approve', { task_id: overlayState.activeApprovalTaskId, decision });
     setFeedback(`Decision recorded: ${decision}`);
-    await pollSnapshot();
   } catch (err) {
     setFeedback(`Approval error: ${err.message}`);
   }
@@ -287,16 +414,12 @@ document.getElementById('open-dashboard-btn').addEventListener('click', () => {
   window.open('/', 'forgeos-control-center');
 });
 
-// Keyboard accessibility: Escape stops immediately; '/' opens text input; 'm' toggles mute
 document.addEventListener('keydown', (e) => {
   const tag = (e.target && e.target.tagName) || '';
   const typing = tag === 'INPUT' || tag === 'TEXTAREA';
   if (e.key === 'Escape') {
-    if (typing) {
-      hideInputForm();
-    } else {
-      stopOrCancel();
-    }
+    if (typing) hideInputForm();
+    else stopOrCancel();
   } else if (!typing && e.key === '/') {
     e.preventDefault();
     showInputForm();
@@ -305,5 +428,5 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+drawSiriOrb();
 pollSnapshot();
-setInterval(pollSnapshot, 1000);

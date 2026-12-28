@@ -7,36 +7,29 @@
   <link rel="stylesheet" href="/overlay.css" />
 </head>
 <body>
-  <main id="overlay-shell" class="overlay-shell state-idle" role="region" aria-label="ForgeOS Ambient Overlay" data-state="idle">
-    <div class="overlay-header">
-      <div class="orb-wrap" aria-hidden="true">
-        <div class="orb-ring"></div>
-        <!-- Waveform bars (active during listening / speaking) -->
-        <div class="waveform" id="waveform">
-          <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
-        </div>
-        <!-- Thinking / verifying particles -->
-        <div class="particles" id="particles">
-          <span></span><span></span><span></span><span></span>
-        </div>
-        <!-- Static center dot / state glyph -->
-        <div class="orb-core" id="orb-core">F</div>
-      </div>
+  <main id="overlay-shell" class="siri-capsule" role="region" aria-label="ForgeOS Ambient Overlay" data-state="idle">
+    <div class="siri-row">
+      <button type="button" id="speak-btn" class="orb-button" aria-pressed="false" aria-label="Tap orb to speak or stop" title="Tap orb to speak or stop">
+        <canvas id="siri-orb" width="144" height="144" aria-hidden="true"></canvas>
+      </button>
 
-      <div class="status-meta">
-        <div class="status-row">
-          <span class="state-chip" id="state-chip" role="status" aria-live="polite">Idle</span>
+      <div class="siri-meta">
+        <p class="caption-primary" id="status-detail" role="status" aria-live="polite">Say "Hey Forge" or tap orb</p>
+        <div class="caption-row">
+          <span class="state-chip" id="state-chip">Idle</span>
           <span class="mic-indicator" id="mic-indicator" aria-live="polite">Mic off</span>
         </div>
-        <p class="status-detail" id="status-detail">Say "Hey Forge", press Speak, or type a task.</p>
       </div>
 
-      <button type="button" id="open-dashboard-btn" class="icon-btn" title="Open Control Center" aria-label="Open Control Center">
-        &#x2197;
-      </button>
+      <div class="siri-actions" role="toolbar" aria-label="Ambient controls">
+        <button type="button" id="type-btn" class="pill-btn" aria-expanded="false" title="Type a task (/)">Type</button>
+        <button type="button" id="mute-btn" class="pill-btn" aria-pressed="false" title="Mute / unmute (m)">Mute</button>
+        <button type="button" id="stop-btn" class="pill-btn danger" hidden title="Stop / interrupt (Esc)">Stop</button>
+        <button type="button" id="open-dashboard-btn" class="pill-btn" title="Open Control Center" aria-label="Open Control Center">&#x2197;</button>
+      </div>
     </div>
 
-    <!-- High-contrast approval card (shown only when a task awaits approval) -->
+    <!-- High-contrast approval card (expanded only when awaiting_approval) -->
     <section id="approval-panel" class="approval-panel" hidden aria-label="Action approval required">
       <div class="approval-head">
         <span class="risk-pill" id="approval-risk">RISK</span>
@@ -53,18 +46,10 @@
     <!-- Editable transcript & text fallback input -->
     <form id="overlay-form" class="overlay-form" hidden>
       <label for="overlay-input" class="sr-only">Edit transcript or type a task</label>
-      <input id="overlay-input" type="text" placeholder="Type a task or edit transcript..." autocomplete="off" />
+      <input id="overlay-input" type="text" placeholder="Ask ForgeOS or edit transcript..." autocomplete="off" />
       <button type="submit" class="btn btn-primary">Send</button>
       <button type="button" id="hide-input-btn" class="btn btn-secondary">Hide</button>
     </form>
-
-    <!-- Immediate controls: Speak/Stop, Mute, Type, Cancel/Interrupt -->
-    <div class="controls-row primary-controls" role="toolbar" aria-label="Ambient controls">
-      <button type="button" id="speak-btn" class="btn btn-primary" aria-pressed="false">Speak</button>
-      <button type="button" id="mute-btn" class="btn btn-secondary" aria-pressed="false">Mute</button>
-      <button type="button" id="type-btn" class="btn btn-secondary" aria-expanded="false">Type</button>
-      <button type="button" id="stop-btn" class="btn btn-danger" hidden>Stop</button>
-    </div>
 
     <div id="overlay-feedback" class="overlay-feedback" role="status" aria-live="polite"></div>
   </main>

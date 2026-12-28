@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -39,8 +39,9 @@ use crate::{
     voice::{
         self,
         pipeline::{
-            match_wake_phrase, record_ephemeral_wav, GatewaySttAdapter, GatewayTtsAdapter,
-            LocalSystemTts, SpeechToText, TextToSpeech, VoiceSessionMachine, VoiceSessionState,
+            match_wake_phrase, record_ephemeral_wav, record_ephemeral_wav_with_level,
+            GatewaySttAdapter, GatewayTtsAdapter, LocalSystemTts, SpeechToText, TextToSpeech,
+            VoiceSessionMachine, VoiceSessionState,
         },
     },
 };
@@ -102,6 +103,7 @@ pub struct ServiceState {
     voice_session: Mutex<VoiceSessionMachine>,
     voice_stop_recording: Arc<AtomicBool>,
     voice_cancel_requested: Arc<AtomicBool>,
+    voice_audio_level: Arc<AtomicU32>,
     voice_busy: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 }
@@ -123,9 +125,14 @@ impl ServiceState {
             voice_session: Mutex::new(VoiceSessionMachine::default()),
             voice_stop_recording: Arc::new(AtomicBool::new(false)),
             voice_cancel_requested: Arc::new(AtomicBool::new(false)),
+            voice_audio_level: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             voice_busy: Arc::new(AtomicBool::new(false)),
             shutdown,
         }
+    }
+
+    fn current_audio_level(&self) -> f32 {
+        f32::from_bits(self.voice_audio_level.load(Ordering::Relaxed))
     }
 
     pub fn submit_task_internal(self: &Arc<Self>, payload: TaskSubmitPayload) -> Result<String> {
@@ -414,7 +421,7 @@ impl ServiceState {
                 IpcResponse::ok(
                     req.request_id,
                     json!({
-                        "overlay": vm.overlay_state(),
+                        "overlay": vm.overlay_state_with_level(self.current_audio_level()),
                         "capabilities": caps,
                     }),
                 )
@@ -517,7 +524,7 @@ impl ServiceState {
                         "policies": policy_rows,
                         "voice": {
                             "config": voice_cfg,
-                            "overlay": vm.overlay_state(),
+                            "overlay": vm.overlay_state_with_level(self.current_audio_level()),
                             "capabilities": voice::pipeline::detect_voice_capabilities(),
                         },
                         "platform": crate::agent::surfaces::platform_compatibility_matrix(),
@@ -1140,8 +1147,9 @@ async fn run_push_to_talk_capture(state: Arc<ServiceState>) {
 
     state.voice_stop_recording.store(false, Ordering::SeqCst);
     let stop_flag = Arc::clone(&state.voice_stop_recording);
+    let level_out = Arc::clone(&state.voice_audio_level);
     let rec = tokio::task::spawn_blocking(move || {
-        record_ephemeral_wav(Duration::from_secs(8), &stop_flag)
+        record_ephemeral_wav_with_level(Duration::from_secs(8), &stop_flag, Some(&level_out))
     })
     .await;
 
@@ -1466,8 +1474,11 @@ async fn capture_voice_turn(
     }
     let cmd_stop = Arc::clone(stop_flag);
     cmd_stop.store(false, Ordering::SeqCst);
-    let cmd_clip =
-        tokio::task::spawn_blocking(move || record_ephemeral_wav(duration, &cmd_stop)).await;
+    let level_out = Arc::clone(&state.voice_audio_level);
+    let cmd_clip = tokio::task::spawn_blocking(move || {
+        record_ephemeral_wav_with_level(duration, &cmd_stop, Some(&level_out))
+    })
+    .await;
     if state.voice_cancel_requested.load(Ordering::SeqCst) {
         return None;
     }
