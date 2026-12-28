@@ -16,8 +16,12 @@ services:
       FORGEOS_UI_HOST: "0.0.0.0"
       FORGEOS_UI_PORT: "4789"
       XDG_DATA_HOME: "/data"
+      XDG_RUNTIME_DIR: "/run/user/1000"
+      PULSE_SERVER: "unix:/run/user/1000/pulse/native"
     volumes:
       - forgeos-data:/data
+      - ${XDG_RUNTIME_DIR:-/run/user/1000}/pipewire-0:/run/user/1000/pipewire-0
+      - ${XDG_RUNTIME_DIR:-/run/user/1000}/pulse:/run/user/1000/pulse
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

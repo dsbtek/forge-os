@@ -31,11 +31,16 @@ RUN --mount=type=bind,from=cargo_cache,target=/tmp/cargo-cache \
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        pipewire-bin \
+        alsa-utils \
+        libasound2-plugins \
+        espeak-ng \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 --shell /bin/sh forgeos \
-    && mkdir -p /app /data \
-    && chown -R forgeos:forgeos /app /data
+    && mkdir -p /app /data /run/user/1000 \
+    && chown -R forgeos:forgeos /app /data /run/user/1000
 
 WORKDIR /app
 
