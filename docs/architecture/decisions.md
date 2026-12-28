@@ -148,7 +148,7 @@ This document records the recommended and adopted decisions for the 11 open ques
 | Subsystem | Limit | Rationale |
 | --- | --- | --- |
 | **Idle wake listening** | Dedicated ONNX target: `< 5%` single-core CPU, `< 150 MiB` RSS. Rolling STT fallback: `≤ 4s` ephemeral chunk, `≥ 250 ms` pause between chunks, immediate file deletion, auto-pause when muted. | Keeps laptops quiet and prevents disk/battery drain. |
-| **Local inference** | Serialized LLM turns (`1` active chat completion at a time on CPU-only hosts), `max_tokens = 384` per agent turn, proactive session compaction at `1350` context tokens (2048 window), `90s` HTTP timeout. | Prevents CPU memory-bandwidth thrashing and context overflow on 1B–3B local models. |
+| **Local inference** | Serialized LLM turns (`1` active chat completion at a time on CPU-only hosts), `max_tokens = 384` per agent turn, proactive session compaction at `2200` context tokens (`2560` soft budget / `8192` hard `LLAMA_CTX_SIZE`), `90s` HTTP timeout. | Prevents CPU memory-bandwidth thrashing and keeps prefill fast while allowing tool schemas to burst up to `8192` tokens. |
 | **Background service & agent loop** | `LoopBudget`: `12` steps, `120s` wall-clock, `32,000` tokens, `3` invalid tool calls, `2` replans, `2` consecutive errors; `300s` approval wait timeout; max **`4` concurrent active tasks**; max **`100` retained task records** in service memory; `0` idle UI animation/GPU work. | Bounds runaway loops, prevents unbounded memory growth, and keeps service responsive. |
 
 - **Enforcement:** `LoopBudget` in `src/agent/state.rs`, `COMPACTION_CONTEXT_THRESHOLD` and `DEFAULT_AGENT_MAX_TOKENS` in `src/model/provider.rs`, `MAX_CONCURRENT_TASKS` and `MAX_RETAINED_TASKS` in `src/service/server.rs`.

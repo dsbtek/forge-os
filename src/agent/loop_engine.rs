@@ -1371,7 +1371,7 @@ mod tests {
     async fn triggers_proactive_compaction_when_context_tokens_reach_threshold() {
         let mut high_ctx = tool_turn("task.complete", r#"{"summary":"Done."}"#, 40);
         high_ctx.meta = GatewayResponseMeta {
-            context_tokens: Some(1400),
+            context_tokens: Some(2250),
             routed_model: Some("coder".to_owned()),
             route_reason: Some("code_keyword".to_owned()),
             ..GatewayResponseMeta::default()

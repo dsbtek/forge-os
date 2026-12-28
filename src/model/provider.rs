@@ -12,7 +12,7 @@ use super::protocol::{
 };
 
 const DEFAULT_AGENT_MAX_TOKENS: u32 = 384;
-pub const COMPACTION_CONTEXT_THRESHOLD: u32 = 1350;
+pub const COMPACTION_CONTEXT_THRESHOLD: u32 = 2200;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -242,7 +242,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 messages: outgoing_messages,
                 tools: tools.to_vec(),
                 tool_choice: if tools.is_empty() { None } else { Some("auto") },
-                temperature: 0.1,
+                temperature: 0.15,
                 max_tokens: Some(DEFAULT_AGENT_MAX_TOKENS),
                 stream: false,
             };

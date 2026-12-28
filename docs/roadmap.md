@@ -243,7 +243,7 @@ The 11 open questions from TDD §18 and the skill-driven goal have recommended d
 | 8 | Risk classification | 3-tier runtime-enforced `low` / `medium` / `high` + skill risk floor (`skill.risk_level >= max(capability risks)`) | Adopted & enforced |
 | 9 | Verification evidence | Independent read-only checks per task class (`url_*`, `document_text_contains`, `file_exists`, `active_window_ready`); no check ⇒ `partial`/`inconclusive`, never `verified` | Adopted & enforced |
 | 10 | Contribution & release governance | Minimized `ExperienceRecord` v1 only (off by default); release gates: `low` = eval + signed CI, `medium` = +1 maintainer review, `high` = +2 security approvals + user opt-in | Adopted & enforced |
-| 11 | Resource limits | Wake `< 5%` CPU / `< 150 MiB` RSS (or `≤ 4s` rolling chunk); serialized local LLM (`384` max tokens, compact at `1350`); `LoopBudget` (`12` steps / `120s` / `32k` tokens), max `4` concurrent tasks, max `100` retained tasks | Adopted & enforced |
+| 11 | Resource limits | Wake `< 5%` CPU / `< 150 MiB` RSS (or `≤ 4s` rolling chunk); serialized local LLM (`384` max tokens, compact at `2200` / `8192` ctx); `LoopBudget` (`12` steps / `120s` / `32k` tokens), max `4` concurrent tasks, max `100` retained tasks | Adopted & enforced |
 
 ## Product measures
 
