@@ -9,12 +9,26 @@
   "app": {
     "windows": [
       {
+        "label": "control-center",
         "title": "ForgeOS Control Center",
+        "url": "index.html",
         "width": 1200,
         "height": 780,
         "minWidth": 840,
         "minHeight": 560,
         "resizable": true
+      },
+      {
+        "label": "ambient-overlay",
+        "title": "ForgeOS Ambient Overlay",
+        "url": "overlay.html",
+        "width": 440,
+        "height": 240,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false
       }
     ],
     "security": {

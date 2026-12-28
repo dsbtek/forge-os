@@ -44,7 +44,7 @@ pub async fn serve_ui_bridge(port: u16, ui_dist_dir: PathBuf) -> Result<()> {
     });
 
     eprintln!(
-        "ForgeOS Control Center UI available at http://{addr} (loopback only; Ctrl+C to stop)."
+        "ForgeOS Control Center UI available at http://{addr} (Ambient Overlay at http://{addr}/overlay; loopback only; Ctrl+C to stop)."
     );
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -109,17 +109,10 @@ fn handle_http_connection(mut stream: TcpStream, dist_dir: &Path) -> Result<()> 
     }
 
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            serve_static(&mut stream, &dist_dir.join("index.html"), "text/html; charset=utf-8")
+        ("GET", p) if resolve_static_asset(p).is_some() => {
+            let (filename, content_type) = resolve_static_asset(p).unwrap();
+            serve_static(&mut stream, &dist_dir.join(filename), content_type)
         }
-        ("GET", "/styles.css") => {
-            serve_static(&mut stream, &dist_dir.join("styles.css"), "text/css; charset=utf-8")
-        }
-        ("GET", "/app.js") => serve_static(
-            &mut stream,
-            &dist_dir.join("app.js"),
-            "application/javascript; charset=utf-8",
-        ),
         ("POST", "/api/ipc") => {
             let body = req_str.split("\r\n\r\n").nth(1).unwrap_or_default();
             let parsed: BridgeRequest = match serde_json::from_str(body.trim()) {
@@ -168,6 +161,18 @@ fn handle_http_connection(mut stream: TcpStream, dist_dir: &Path) -> Result<()> 
     }
 }
 
+fn resolve_static_asset(path: &str) -> Option<(&'static str, &'static str)> {
+    match path {
+        "/" | "/index.html" => Some(("index.html", "text/html; charset=utf-8")),
+        "/styles.css" => Some(("styles.css", "text/css; charset=utf-8")),
+        "/app.js" => Some(("app.js", "application/javascript; charset=utf-8")),
+        "/overlay" | "/overlay.html" => Some(("overlay.html", "text/html; charset=utf-8")),
+        "/overlay.css" => Some(("overlay.css", "text/css; charset=utf-8")),
+        "/overlay.js" => Some(("overlay.js", "application/javascript; charset=utf-8")),
+        _ => None,
+    }
+}
+
 fn serve_static(stream: &mut TcpStream, path: &Path, content_type: &str) -> Result<()> {
     match fs::read(path) {
         Ok(bytes) => write_response(stream, "200 OK", content_type, &bytes),
@@ -194,4 +199,31 @@ fn write_response(
     stream.write_all(body)?;
     stream.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_static_asset;
+
+    #[test]
+    fn resolves_control_center_and_ambient_overlay_assets_strictly() {
+        assert_eq!(
+            resolve_static_asset("/"),
+            Some(("index.html", "text/html; charset=utf-8"))
+        );
+        assert_eq!(
+            resolve_static_asset("/overlay"),
+            Some(("overlay.html", "text/html; charset=utf-8"))
+        );
+        assert_eq!(
+            resolve_static_asset("/overlay.css"),
+            Some(("overlay.css", "text/css; charset=utf-8"))
+        );
+        assert_eq!(
+            resolve_static_asset("/overlay.js"),
+            Some(("overlay.js", "application/javascript; charset=utf-8"))
+        );
+        assert_eq!(resolve_static_asset("/../Cargo.toml"), None);
+        assert_eq!(resolve_static_asset("/etc/passwd"), None);
+    }
 }

@@ -253,6 +253,10 @@ document.body.addEventListener('click', async (e) => {
   }
 });
 
+document.getElementById('open-overlay-btn').addEventListener('click', () => {
+  window.open('/overlay', 'forgeos-ambient-overlay', 'width=460,height=280,resizable=yes');
+});
+
 document.getElementById('refresh-btn').addEventListener('click', refresh);
 
 refresh();
