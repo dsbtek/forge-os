@@ -566,6 +566,62 @@ struct TaskCompleteArgs {
 /// plus runtime control tools (`task.complete`, `task.ask_user`) and optional skill tools.
 /// Keeping disabled tools out of the prompt both reduces attack surface and keeps prompt
 /// token counts small enough for 2048-context local `llama.cpp` models.
+/// Select a compact, task-relevant subset of policy-enabled tool definitions so small local
+/// models (e.g. 2048-token `llama.cpp` contexts) never overflow context with unrelated schemas.
+pub fn select_tools_for_task(
+    task: &str,
+    policy: &[(ToolId, ToolApprovalMode)],
+    has_skill_references: bool,
+    has_skill_recipes: bool,
+    has_selected_skills: bool,
+) -> Vec<ToolDefinition> {
+    let lower = task.to_ascii_lowercase();
+    let wants_browser = [
+        "firefox", "browser", "http://", "https://", "website", "url", "page", "open ",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    let wants_desktop = wants_browser
+        || ["writer", "libreoffice", "document", "window", "button", "screenshot"]
+            .iter()
+            .any(|k| lower.contains(k));
+    let wants_input = [
+        "type", "keyboard", "mouse", "click", "scroll", "press", "cursor", "key",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    let wants_web_research = !has_selected_skills
+        || [
+            "search", "internet", "web", "google", "look up", "lookup", "research", "fetch",
+            "skill", "how to",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+    let wants_files = ["file", "folder", "directory", "read", "write", "move", "save"]
+        .iter()
+        .any(|k| lower.contains(k));
+    let wants_mcp = lower.contains("mcp");
+
+    let all = catalog_tool_definitions_for_policy(policy, has_skill_references, has_skill_recipes);
+    all.into_iter()
+        .filter(|def| match def.function.name.as_str() {
+            // Core always-available tools
+            "shell.run" | "task.complete" | "task.ask_user" => true,
+            "app.launch" | "browser.navigate" => wants_browser || wants_desktop || !has_selected_skills,
+            "app.attach" | "ui.snapshot" | "ui.click" | "ui.type" | "ui.key" | "ui.scroll"
+            | "ui.select" | "ui.focus" | "ui.screenshot" => wants_desktop,
+            "ui.observe" => false, // ui.snapshot supersedes ui.observe for agent loop
+            "input.type_human" | "input.key" | "input.mouse_move" | "input.mouse_click"
+            | "input.mouse_scroll" => wants_input,
+            "web.search" | "net.fetch" | "skill.create_draft" => wants_web_research,
+            "workspace.read" | "workspace.write" | "fs.move" => wants_files,
+            "mcp.call" => wants_mcp,
+            "skill.read_reference" | "recipe.run" => true,
+            _ => false,
+        })
+        .collect()
+}
+
 pub fn catalog_tool_definitions_for_policy(
     policy: &[(ToolId, ToolApprovalMode)],
     has_skill_references: bool,

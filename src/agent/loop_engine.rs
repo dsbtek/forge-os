@@ -21,7 +21,7 @@ use super::{
     audit::{AuditDecision, AuditEntry},
     state::{AgentReport, LoopBudget, TaskState},
     validator::{
-        catalog_tool_definitions_for_policy, validate_tool_call, RiskLevel, ValidatedToolCall,
+        select_tools_for_task, validate_tool_call, RiskLevel, ValidatedToolCall,
     },
     verifier::{
         derive_checks, TaskVerifier, VerificationCheckEvidence, VerificationContext,
@@ -98,7 +98,13 @@ pub async fn run_agent_loop(
     );
 
     let policy = crate::policy::tool_config::status().unwrap_or_default();
-    let tools = catalog_tool_definitions_for_policy(&policy, !loaded_skill_bodies.is_empty(), false);
+    let tools = select_tools_for_task(
+        task,
+        &policy,
+        !loaded_skill_bodies.is_empty(),
+        false,
+        !selected_skills.is_empty(),
+    );
     let system_prompt = build_agent_system_prompt(&selected_skills, loaded_skill_bodies);
     let mut messages = vec![
         AgentChatMessage::system(system_prompt),
@@ -245,6 +251,10 @@ pub async fn run_agent_loop(
         {
             Ok(turn) => turn,
             Err(err) => {
+                eprintln!(
+                    "Model provider error for task {}: {err}",
+                    report_ctx.task_id
+                );
                 trace.record(
                     LifecycleStage::Plan,
                     StageStatus::Failed,

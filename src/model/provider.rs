@@ -7,8 +7,8 @@ use serde::Serialize;
 use crate::config::{GatewayIdentity, Settings};
 
 use super::protocol::{
-    AgentChatMessage, GatewayResponseMeta, RawToolCall, TokenUsage, ToolChatRequest,
-    ToolChatResponse, ToolDefinition,
+    AgentChatMessage, GatewayResponseMeta, RawFunctionCall, RawToolCall, TokenUsage,
+    ToolChatRequest, ToolChatResponse, ToolDefinition,
 };
 
 const DEFAULT_AGENT_MAX_TOKENS: u32 = 384;
@@ -247,7 +247,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 stream: false,
             };
             let url = self.endpoint("v1/chat/completions")?;
-            let req = self.apply_gateway_headers(self.authorize(self.client.post(url).json(&request)));
+            let req = self.apply_gateway_headers(self.authorize(self.client.post(url.clone()).json(&request)));
             let response = req
                 .send()
                 .await
@@ -255,6 +255,54 @@ impl ModelProvider for OpenAiCompatibleProvider {
             if !response.status().is_success() {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
+                if !tools.is_empty() && is_tool_format_server_error(status.as_u16(), &body) {
+                    // Fallback for small local llama.cpp models whose output fails strict PEG tool parsing:
+                    // retry without native `tools` and parse a single JSON tool call from plain text.
+                    let fallback_messages = build_json_tool_fallback_messages(outgoing_messages, tools);
+                    let fallback_req = ToolChatRequest {
+                        model: &self.model,
+                        messages: &fallback_messages,
+                        tools: Vec::new(),
+                        tool_choice: None,
+                        temperature: 0.1,
+                        max_tokens: Some(DEFAULT_AGENT_MAX_TOKENS),
+                        stream: false,
+                    };
+                    let fb_resp = self
+                        .apply_gateway_headers(self.authorize(self.client.post(url).json(&fallback_req)))
+                        .send()
+                        .await
+                        .context("Could not reach model provider during JSON tool-call fallback")?;
+                    if fb_resp.status().is_success() {
+                        let mut fb_meta = extract_gateway_meta(fb_resp.headers());
+                        let fb_parsed: ToolChatResponse = fb_resp
+                            .json()
+                            .await
+                            .context("Model provider returned invalid JSON in fallback response")?;
+                        let fb_choice = fb_parsed
+                            .choices
+                            .into_iter()
+                            .next()
+                            .context("Model provider returned no choices in fallback response")?;
+                        fb_meta.finish_reason = fb_choice.finish_reason;
+                        let mut tool_calls = fb_choice.message.tool_calls;
+                        let mut content = fb_choice.message.content;
+                        if tool_calls.is_empty() {
+                            if let Some(raw_text) = content.as_deref() {
+                                if let Some(tc) = extract_json_tool_call(raw_text) {
+                                    tool_calls.push(tc);
+                                    content = None;
+                                }
+                            }
+                        }
+                        return Ok(ProviderTurn {
+                            content,
+                            tool_calls,
+                            usage: fb_parsed.usage,
+                            meta: fb_meta,
+                        });
+                    }
+                }
                 let snippet: String = body.trim().chars().take(240).collect();
                 if snippet.is_empty() {
                     bail!("Model provider '{}' returned HTTP {status}", self.provider_id);
@@ -309,6 +357,126 @@ impl ModelProvider for OpenAiCompatibleProvider {
             Ok(resp.status().is_success())
         })
     }
+}
+
+pub fn is_tool_format_server_error(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 500) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("peg-native")
+        || lower.contains("peg")
+        || lower.contains("grammar")
+        || lower.contains("tool")
+}
+
+fn build_json_tool_fallback_messages(
+    messages: &[AgentChatMessage],
+    tools: &[ToolDefinition],
+) -> Vec<AgentChatMessage> {
+    let tool_list: Vec<String> = tools
+        .iter()
+        .map(|t| {
+            let req = t
+                .function
+                .parameters
+                .get("required")
+                .and_then(|r| r.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if req.is_empty() {
+                t.function.name.clone()
+            } else {
+                format!("{}({req})", t.function.name)
+            }
+        })
+        .collect();
+    let instruction = format!(
+        "To call a tool, respond with ONLY a JSON object: {{\"tool\":\"<name>\",\"arguments\":{{...}}}}.\nAvailable tools: {}.",
+        tool_list.join("; ")
+    );
+
+    let mut out = Vec::with_capacity(messages.len() + 1);
+    let mut injected = false;
+    for msg in messages {
+        if msg.role == "system" && !injected {
+            let existing = msg.content.as_deref().unwrap_or_default();
+            out.push(AgentChatMessage::system(format!("{existing}\n\n{instruction}")));
+            injected = true;
+        } else if msg.role == "tool" {
+            let text = msg.content.as_deref().unwrap_or_default();
+            out.push(AgentChatMessage::user(format!("Tool result: {text}")));
+        } else if msg.role == "assistant" && msg.tool_calls.is_some() {
+            let summary = msg
+                .tool_calls
+                .as_ref()
+                .and_then(|c| c.first())
+                .map(|c| format!("{{\"tool\":\"{}\",\"arguments\":{}}}", c.function.name, c.function.arguments))
+                .unwrap_or_default();
+            out.push(AgentChatMessage {
+                role: "assistant".to_owned(),
+                content: Some(summary),
+                tool_calls: None,
+                tool_call_id: None,
+            });
+        } else {
+            out.push(msg.clone());
+        }
+    }
+    if !injected {
+        out.insert(0, AgentChatMessage::system(instruction));
+    }
+    out
+}
+
+/// Parse a fallback JSON tool call (`{"tool":"...","arguments":{...}}` or `{"name":"...","arguments":{...}}`)
+/// from plain model text, stripping optional markdown fences.
+pub fn extract_json_tool_call(raw: &str) -> Option<RawToolCall> {
+    let trimmed = raw.trim();
+    let unfenced = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```JSON"))
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed)
+        .trim()
+        .strip_suffix("```")
+        .unwrap_or(trimmed)
+        .trim();
+    let start = unfenced.find('{')?;
+    let end = unfenced.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(&unfenced[start..=end]).ok()?;
+    let obj = val.as_object()?;
+    let name = obj
+        .get("tool")
+        .or_else(|| obj.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let args_val = obj
+        .get("arguments")
+        .or_else(|| obj.get("args"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let arguments = match args_val {
+        serde_json::Value::String(s) => s,
+        other => serde_json::to_string(&other).ok()?,
+    };
+    Some(RawToolCall {
+        id: "fallback-tc-1".to_owned(),
+        kind: "function".to_owned(),
+        function: RawFunctionCall {
+            name: name.to_owned(),
+            arguments,
+        },
+    })
 }
 
 pub fn extract_gateway_meta(headers: &reqwest::header::HeaderMap) -> GatewayResponseMeta {
@@ -417,8 +585,9 @@ mod tests {
     use crate::config::{GatewayIdentity, Settings};
 
     use super::{
-        classify_endpoint, extract_gateway_meta, redact_for_cloud_egress, EgressClass,
-        EgressPolicy, OpenAiCompatibleProvider, ProviderKind,
+        classify_endpoint, extract_gateway_meta, extract_json_tool_call,
+        is_tool_format_server_error, redact_for_cloud_egress, EgressClass, EgressPolicy,
+        OpenAiCompatibleProvider, ProviderKind,
     };
 
     #[test]
@@ -514,5 +683,23 @@ mod tests {
         assert!(redacted.contains("[REDACTED_SECRET]"));
         assert!(redacted.contains("api_key=[REDACTED]"));
         assert!(redacted.contains("https://example.com/auth?[REDACTED_QUERY]"));
+    }
+
+    #[test]
+    fn detects_peg_tool_format_error_and_parses_json_fallback_tool_call() {
+        assert!(is_tool_format_server_error(
+            500,
+            r#"{"error":{"code":500,"message":"The model produced output that does not match the expected peg-native format"}}"#
+        ));
+        assert!(!is_tool_format_server_error(503, "service unavailable"));
+
+        let tc = extract_json_tool_call(
+            "```json\n{\"tool\":\"shell.run\",\"arguments\":{\"command\":\"df -h\"}}\n```",
+        )
+        .unwrap();
+        assert_eq!(tc.function.name, "shell.run");
+        assert!(tc.function.arguments.contains("df -h"));
+
+        assert!(extract_json_tool_call("Sure, I can help with that!").is_none());
     }
 }
