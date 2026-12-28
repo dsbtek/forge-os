@@ -84,11 +84,13 @@ function deriveEffectiveState(snap) {
     return {
       state: voiceOverlay.state,
       label: voiceOverlay.label,
-      detail: voiceOverlay.transcript
-        ? `Transcript: "${voiceOverlay.transcript}"`
-        : voiceOverlay.mic_active
-          ? 'Microphone active — click Stop or press Escape to end capture.'
-          : `Voice session: ${voiceOverlay.label}`,
+      detail: voiceOverlay.assistant_reply
+        ? voiceOverlay.assistant_reply
+        : voiceOverlay.transcript
+          ? `Transcript: "${voiceOverlay.transcript}"`
+          : voiceOverlay.mic_active
+            ? 'Microphone active — click Stop or press Escape to end capture.'
+            : `Voice session: ${voiceOverlay.label}`,
       micActive: voiceOverlay.mic_active,
       muted: voiceOverlay.muted,
       approvalTask: null,
@@ -147,9 +149,10 @@ function renderOverlay() {
   micEl.textContent = eff.muted ? 'Mic muted' : eff.micActive ? 'Mic active' : 'Mic off';
 
   const speakBtn = document.getElementById('speak-btn');
-  const isListening = eff.state === 'listening';
-  speakBtn.textContent = isListening ? 'Stop Mic' : eff.state === 'transcribing' ? 'Transcribing...' : 'Speak';
-  speakBtn.setAttribute('aria-pressed', String(isListening));
+  const isListening = eff.state === 'listening' || eff.state === 'wake_detected';
+  const isTranscribing = eff.state === 'transcribing';
+  speakBtn.textContent = isListening ? 'Stop Mic' : isTranscribing ? 'Cancel STT' : 'Speak';
+  speakBtn.setAttribute('aria-pressed', String(isListening || isTranscribing));
 
   const muteBtn = document.getElementById('mute-btn');
   muteBtn.textContent = eff.muted ? 'Unmute' : 'Mute';
@@ -192,9 +195,14 @@ async function pollSnapshot() {
 }
 
 document.getElementById('speak-btn').addEventListener('click', async () => {
-  const isListening = overlayState.snapshot?.voice?.overlay?.state === 'listening';
+  const currentState = overlayState.snapshot?.voice?.overlay?.state;
+  const isActiveVoice = ['listening', 'wake_detected', 'transcribing'].includes(currentState);
   try {
-    const res = await ipc(isListening ? 'voice.session.stop' : 'voice.session.start');
+    const res = await ipc(isActiveVoice ? 'voice.session.stop' : 'voice.session.start');
+    if (overlayState.snapshot?.voice && res.overlay) {
+      overlayState.snapshot.voice.overlay = res.overlay;
+      renderOverlay();
+    }
     setFeedback(`Voice: ${res.overlay.label}`);
     await pollSnapshot();
   } catch (err) {

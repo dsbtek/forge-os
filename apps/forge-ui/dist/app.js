@@ -64,9 +64,10 @@ function render() {
   document.getElementById('overlay-badge').textContent = overlay ? `Voice: ${overlay.label}` : 'Voice: Unavailable';
   const voiceBtn = document.getElementById('voice-toggle-btn');
   if (overlay && voiceBtn) {
-    const isListening = overlay.state === 'listening';
-    voiceBtn.textContent = isListening ? 'Stop Mic' : overlay.state === 'transcribing' ? 'Transcribing...' : 'Voice';
-    voiceBtn.setAttribute('aria-pressed', String(isListening));
+    const isListening = overlay.state === 'listening' || overlay.state === 'wake_detected';
+    const isTranscribing = overlay.state === 'transcribing';
+    voiceBtn.textContent = isListening ? 'Stop Mic' : isTranscribing ? 'Cancel STT' : 'Voice';
+    voiceBtn.setAttribute('aria-pressed', String(isListening || isTranscribing));
     if (overlay.transcript && overlay.transcript !== state.lastTranscript) {
       state.lastTranscript = overlay.transcript;
       const input = document.getElementById('task-input');
@@ -204,9 +205,14 @@ document.getElementById('task-form').addEventListener('submit', async (e) => {
 
 document.getElementById('voice-toggle-btn').addEventListener('click', async () => {
   const feedback = document.getElementById('submit-feedback');
-  const isListening = state.snapshot?.voice?.overlay?.state === 'listening';
+  const currentState = state.snapshot?.voice?.overlay?.state;
+  const isActiveVoice = ['listening', 'wake_detected', 'transcribing'].includes(currentState);
   try {
-    const res = await api(isListening ? 'voice.session.stop' : 'voice.session.start');
+    const res = await api(isActiveVoice ? 'voice.session.stop' : 'voice.session.start');
+    if (state.snapshot?.voice && res.overlay) {
+      state.snapshot.voice.overlay = res.overlay;
+      render();
+    }
     feedback.textContent = `Voice state: ${res.overlay.label}`;
     await refresh();
   } catch (err) {

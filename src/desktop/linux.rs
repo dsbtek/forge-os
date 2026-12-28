@@ -52,6 +52,9 @@ pub fn launch(target: LaunchTarget) -> Result<u32> {
     let child = Command::new(spec.program)
         .args(spec.args)
         .env_remove("API_KEY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .with_context(|| {
             format!(
@@ -67,6 +70,9 @@ pub fn navigate(url: &str) -> Result<u32> {
     let child = Command::new(spec.program)
         .args(spec.args)
         .env_remove("API_KEY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .context("Could not start Firefox. Confirm it is installed and available on PATH")?;
     Ok(child.id())

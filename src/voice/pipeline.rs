@@ -84,6 +84,8 @@ pub struct AmbientOverlayState {
     pub text_fallback_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_reply: Option<String>,
     pub controls: Vec<&'static str>,
 }
 
@@ -93,6 +95,7 @@ pub struct VoiceSessionMachine {
     state: VoiceSessionState,
     muted: bool,
     transcript: Option<String>,
+    assistant_reply: Option<String>,
 }
 
 impl Default for VoiceSessionMachine {
@@ -101,6 +104,7 @@ impl Default for VoiceSessionMachine {
             state: VoiceSessionState::Idle,
             muted: false,
             transcript: None,
+            assistant_reply: None,
         }
     }
 }
@@ -154,6 +158,10 @@ impl VoiceSessionMachine {
 
     pub fn transition(&mut self, next: VoiceSessionState) {
         self.state = next;
+    }
+
+    pub fn set_assistant_reply(&mut self, reply: Option<String>) {
+        self.assistant_reply = reply.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
     }
 
     /// Immediate stop/cancel/interrupt from any state.
@@ -229,6 +237,7 @@ impl VoiceSessionMachine {
             muted: self.muted,
             text_fallback_available: true,
             transcript: self.transcript.clone(),
+            assistant_reply: self.assistant_reply.clone(),
             controls,
         }
     }

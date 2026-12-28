@@ -101,6 +101,7 @@ pub struct ServiceState {
     tasks: Mutex<BTreeMap<String, ManagedTask>>,
     voice_session: Mutex<VoiceSessionMachine>,
     voice_stop_recording: Arc<AtomicBool>,
+    voice_cancel_requested: Arc<AtomicBool>,
     voice_busy: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 }
@@ -121,6 +122,7 @@ impl ServiceState {
             tasks: Mutex::new(BTreeMap::new()),
             voice_session: Mutex::new(VoiceSessionMachine::default()),
             voice_stop_recording: Arc::new(AtomicBool::new(false)),
+            voice_cancel_requested: Arc::new(AtomicBool::new(false)),
             voice_busy: Arc::new(AtomicBool::new(false)),
             shutdown,
         }
@@ -377,19 +379,31 @@ impl ServiceState {
                     }
                     vm.overlay_state()
                 };
-                self.voice_stop_recording.store(false, Ordering::Relaxed);
-                if !self.voice_busy.swap(true, Ordering::SeqCst) {
-                    let state_ref = Arc::clone(self);
-                    tokio::spawn(async move {
-                        run_push_to_talk_capture(state_ref).await;
-                    });
+                self.voice_cancel_requested.store(false, Ordering::SeqCst);
+                // If the background wake loop is currently holding `voice_busy`, signal it to
+                // finish its current chunk early so push-to-talk can acquire the mic promptly.
+                if self.voice_busy.load(Ordering::SeqCst) {
+                    self.voice_stop_recording.store(true, Ordering::SeqCst);
+                } else {
+                    self.voice_stop_recording.store(false, Ordering::SeqCst);
                 }
+                let state_ref = Arc::clone(self);
+                tokio::spawn(async move {
+                    run_push_to_talk_capture(state_ref).await;
+                });
                 IpcResponse::ok(req.request_id, json!({ "overlay": overlay }))
             }
             IpcRequestKind::VoiceSessionStop => {
-                self.voice_stop_recording.store(true, Ordering::Relaxed);
+                self.voice_stop_recording.store(true, Ordering::SeqCst);
                 let mut vm = self.voice_session.lock().unwrap();
-                if !self.voice_busy.load(Ordering::Relaxed) {
+                if self.voice_busy.load(Ordering::SeqCst)
+                    && vm.state() == VoiceSessionState::Listening
+                {
+                    // End microphone capture immediately and show Transcribing while the captured
+                    // clip is processed; a second stop (or mute) cancels transcription immediately.
+                    vm.transition(VoiceSessionState::Transcribing);
+                } else {
+                    self.voice_cancel_requested.store(true, Ordering::SeqCst);
                     vm.stop();
                 }
                 IpcResponse::ok(req.request_id, json!({ "overlay": vm.overlay_state() }))
@@ -435,7 +449,8 @@ impl ServiceState {
                         return IpcResponse::err(req.request_id, err.to_string());
                     }
                     if v {
-                        self.voice_stop_recording.store(true, Ordering::Relaxed);
+                        self.voice_stop_recording.store(true, Ordering::SeqCst);
+                        self.voice_cancel_requested.store(true, Ordering::SeqCst);
                     }
                     let mut vm = self.voice_session.lock().unwrap();
                     vm.set_muted(v);
@@ -1100,11 +1115,41 @@ pub async fn serve_uds(_config: ServiceConfig, _shutdown: Arc<AtomicBool>) -> Re
 /// Records up to 8 seconds (stopping immediately on `voice.session.stop`), transcribes via
 /// `lfm3-audio-2b`, and exposes the editable transcript on `VoiceSessionMachine` for the UI.
 async fn run_push_to_talk_capture(state: Arc<ServiceState>) {
+    // Wait briefly if the background wake loop is finishing an ephemeral chunk.
+    let acquire_deadline = Instant::now() + Duration::from_secs(3);
+    while state.voice_busy.swap(true, Ordering::SeqCst) {
+        if state.voice_cancel_requested.load(Ordering::SeqCst)
+            || state.voice_session.lock().unwrap().state() != VoiceSessionState::Listening
+            || Instant::now() >= acquire_deadline
+        {
+            if state.voice_session.lock().unwrap().state() == VoiceSessionState::Listening {
+                state.voice_session.lock().unwrap().stop();
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Re-check if the user already stopped/cancelled while we were waiting for the mic.
+    if state.voice_cancel_requested.load(Ordering::SeqCst)
+        || state.voice_session.lock().unwrap().state() != VoiceSessionState::Listening
+    {
+        state.voice_busy.store(false, Ordering::SeqCst);
+        return;
+    }
+
+    state.voice_stop_recording.store(false, Ordering::SeqCst);
     let stop_flag = Arc::clone(&state.voice_stop_recording);
     let rec = tokio::task::spawn_blocking(move || {
         record_ephemeral_wav(Duration::from_secs(8), &stop_flag)
     })
     .await;
+
+    if state.voice_cancel_requested.load(Ordering::SeqCst) {
+        state.voice_session.lock().unwrap().stop();
+        state.voice_busy.store(false, Ordering::SeqCst);
+        return;
+    }
 
     let audio = match rec {
         Ok(Ok(a)) => a,
@@ -1133,6 +1178,12 @@ async fn run_push_to_talk_capture(state: Arc<ServiceState>) {
         stt.transcribe(audio).await
     }
     .await;
+
+    if state.voice_cancel_requested.load(Ordering::SeqCst) {
+        state.voice_session.lock().unwrap().stop();
+        state.voice_busy.store(false, Ordering::SeqCst);
+        return;
+    }
 
     match stt_result {
         Ok(transcript) if !transcript.text.is_empty() => {
@@ -1164,10 +1215,12 @@ async fn run_background_wake_loop(state: Arc<ServiceState>, shutdown: Arc<Atomic
             }
         };
 
+        let session_idle = state.voice_session.lock().unwrap().state() == VoiceSessionState::Idle;
         if !cfg.wake_enabled
             || !cfg.stt_enabled
             || cfg.muted
-            || state.voice_busy.load(Ordering::Relaxed)
+            || !session_idle
+            || state.voice_busy.load(Ordering::SeqCst)
         {
             tokio::time::sleep(Duration::from_millis(400)).await;
             continue;
@@ -1226,45 +1279,79 @@ async fn run_background_wake_loop(state: Arc<ServiceState>, shutdown: Arc<Atomic
             continue;
         };
 
-        // Wake phrase detected!
+        // Wake phrase detected — raise native Ambient Overlay and run an interactive multi-turn voice session!
+        state.voice_cancel_requested.store(false, Ordering::SeqCst);
         {
             let mut vm = state.voice_session.lock().unwrap();
             let _ = vm.on_wake_detected(cfg.wake_enabled, cfg.stt_enabled);
         }
+        present_native_ambient_overlay();
 
-        let command_text = if !inline_command.trim().is_empty() {
-            inline_command
+        let had_inline_command = !inline_command.trim().is_empty();
+        let mut next_command = if had_inline_command {
+            Some(inline_command)
         } else {
-            if cfg.tts_enabled {
-                speak_reply_best_effort(&settings, "Listening.").await;
-            }
-            let cmd_stop = Arc::clone(&stop_flag);
-            cmd_stop.store(false, Ordering::Relaxed);
-            let cmd_clip = tokio::task::spawn_blocking(move || {
-                record_ephemeral_wav(Duration::from_secs(5), &cmd_stop)
-            })
-            .await;
-            state
-                .voice_session
-                .lock()
-                .unwrap()
-                .transition(VoiceSessionState::Transcribing);
-            match cmd_clip {
-                Ok(Ok(cmd_audio)) => match stt.transcribe(cmd_audio).await {
-                    Ok(t) => t.text,
-                    Err(_) => String::new(),
-                },
-                _ => String::new(),
+            let greeting = "Yes, I'm listening. How can I help?";
+            speak_and_display(&state, &settings, cfg.tts_enabled, greeting).await;
+            if state.voice_cancel_requested.load(Ordering::SeqCst)
+                || shutdown.load(Ordering::Relaxed)
+            {
+                None
+            } else {
+                let captured = capture_voice_turn(
+                    &state,
+                    &stt,
+                    &stop_flag,
+                    Duration::from_secs(6),
+                )
+                .await;
+                if captured.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    speak_and_display(
+                        &state,
+                        &settings,
+                        cfg.tts_enabled,
+                        "I didn't catch that. Say Hey Forge whenever you're ready.",
+                    )
+                    .await;
+                    None
+                } else {
+                    captured
+                }
             }
         };
 
-        if !command_text.trim().is_empty() {
+        const MAX_WAKE_FOLLOWUP_TURNS: usize = 5;
+        let mut turn = 0usize;
+        while let Some(command_text) = next_command.take() {
+            let trimmed = command_text.trim();
+            if trimmed.is_empty()
+                || state.voice_cancel_requested.load(Ordering::SeqCst)
+                || shutdown.load(Ordering::Relaxed)
+            {
+                break;
+            }
+            if is_voice_dismiss_phrase(trimmed) {
+                speak_and_display(
+                    &state,
+                    &settings,
+                    cfg.tts_enabled,
+                    "Okay, let me know if you need anything else.",
+                )
+                .await;
+                break;
+            }
+
             {
                 let mut vm = state.voice_session.lock().unwrap();
-                let _ = vm.submit_transcript(command_text.clone());
+                let _ = vm.submit_transcript(trimmed.to_owned());
+                vm.set_assistant_reply(Some("Working on your request...".to_owned()));
             }
-            match state.submit_task_internal(TaskSubmitPayload {
-                task: command_text,
+            if turn == 0 && had_inline_command {
+                speak_and_display(&state, &settings, cfg.tts_enabled, "On it.").await;
+            }
+
+            let submitted_id = match state.submit_task_internal(TaskSubmitPayload {
+                task: trimmed.to_owned(),
                 max_steps: None,
                 max_seconds: None,
                 max_tokens: None,
@@ -1272,38 +1359,308 @@ async fn run_background_wake_loop(state: Arc<ServiceState>, shutdown: Arc<Atomic
             }) {
                 Ok(task_id) => {
                     eprintln!("Wake phrase triggered background task {task_id}.");
+                    Some(task_id)
                 }
                 Err(err) => {
                     eprintln!("Wake phrase task rejected by service resource limit: {err}");
+                    speak_and_display(
+                        &state,
+                        &settings,
+                        cfg.tts_enabled,
+                        "I'm busy with other tasks right now. Please try again in a moment.",
+                    )
+                    .await;
+                    None
                 }
-            }
-            if cfg.tts_enabled {
+            };
+
+            let Some(task_id) = submitted_id else {
+                break;
+            };
+
+            // Wait for task outcome (or approval pause) and speak the actual result back.
+            let outcome = wait_for_voice_task_outcome(&state, &task_id, &shutdown).await;
+            let Some(record) = outcome else {
+                break;
+            };
+
+            let reply = build_spoken_task_reply(&record);
+            speak_and_display(&state, &settings, cfg.tts_enabled, &reply).await;
+
+            // If approval is required, stop the wake follow-up loop so the user can approve/deny.
+            if record.state == TaskState::AwaitingApproval {
                 state
                     .voice_session
                     .lock()
                     .unwrap()
-                    .transition(VoiceSessionState::Speaking);
-                speak_reply_best_effort(&settings, "Working on your request.").await;
+                    .transition(VoiceSessionState::AwaitingApproval);
+                break;
+            }
+
+            turn += 1;
+            if turn >= MAX_WAKE_FOLLOWUP_TURNS
+                || state.voice_cancel_requested.load(Ordering::SeqCst)
+                || shutdown.load(Ordering::Relaxed)
+            {
+                break;
+            }
+
+            // Open a brief interactive follow-up window so the user can give another task
+            // without repeating the wake phrase.
+            {
+                let mut vm = state.voice_session.lock().unwrap();
+                vm.set_assistant_reply(Some(
+                    "Listening for a follow-up (or stay silent to finish)...".to_owned(),
+                ));
+            }
+            let followup = capture_voice_turn(
+                &state,
+                &stt,
+                &stop_flag,
+                Duration::from_secs(5),
+            )
+            .await;
+            if let Some(text) = followup {
+                if !text.trim().is_empty() {
+                    next_command = Some(text);
+                }
             }
         }
 
-        state
-            .voice_session
-            .lock()
-            .unwrap()
-            .transition(VoiceSessionState::Idle);
+        {
+            let mut vm = state.voice_session.lock().unwrap();
+            if vm.state() != VoiceSessionState::AwaitingApproval {
+                vm.transition(VoiceSessionState::Idle);
+            }
+        }
         state.voice_busy.store(false, Ordering::SeqCst);
     }
 }
 
-async fn speak_reply_best_effort(settings: &Settings, text: &str) {
-    if let Ok(gw) = GatewayTtsAdapter::new(settings.base_url.clone(), settings.api_key.clone(), None)
+async fn speak_and_display(
+    state: &Arc<ServiceState>,
+    settings: &Settings,
+    tts_enabled: bool,
+    text: &str,
+) {
     {
-        if gw.synthesize(text).await.is_ok() {
-            return;
-        }
+        let mut vm = state.voice_session.lock().unwrap();
+        vm.set_assistant_reply(Some(text.to_owned()));
+        vm.transition(VoiceSessionState::Speaking);
     }
-    let _ = LocalSystemTts.synthesize(text).await;
+    eprintln!("ForgeOS (voice): {text}");
+    if tts_enabled {
+        speak_reply_best_effort(settings, text).await;
+    }
+}
+
+async fn capture_voice_turn(
+    state: &Arc<ServiceState>,
+    stt: &GatewaySttAdapter,
+    stop_flag: &Arc<AtomicBool>,
+    duration: Duration,
+) -> Option<String> {
+    {
+        let mut vm = state.voice_session.lock().unwrap();
+        vm.transition(VoiceSessionState::Listening);
+    }
+    let cmd_stop = Arc::clone(stop_flag);
+    cmd_stop.store(false, Ordering::SeqCst);
+    let cmd_clip =
+        tokio::task::spawn_blocking(move || record_ephemeral_wav(duration, &cmd_stop)).await;
+    if state.voice_cancel_requested.load(Ordering::SeqCst) {
+        return None;
+    }
+    {
+        let mut vm = state.voice_session.lock().unwrap();
+        vm.transition(VoiceSessionState::Transcribing);
+    }
+    match cmd_clip {
+        Ok(Ok(cmd_audio)) => match stt.transcribe(cmd_audio).await {
+            Ok(t) => Some(t.text),
+            Err(_) => None,
+        },
+        _ => None,
+    }
+}
+
+async fn wait_for_voice_task_outcome(
+    state: &Arc<ServiceState>,
+    task_id: &str,
+    shutdown: &Arc<AtomicBool>,
+) -> Option<ServiceTaskRecord> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline
+        && !shutdown.load(Ordering::Relaxed)
+        && !state.voice_cancel_requested.load(Ordering::SeqCst)
+    {
+        let snapshot = {
+            let tasks = state.tasks.lock().unwrap();
+            tasks.get(task_id).map(|m| m.record.clone())
+        };
+        let record = snapshot?;
+        match record.state {
+            TaskState::Planning | TaskState::SelectingSkills => {
+                state
+                    .voice_session
+                    .lock()
+                    .unwrap()
+                    .transition(VoiceSessionState::Planning);
+            }
+            TaskState::Executing => {
+                state
+                    .voice_session
+                    .lock()
+                    .unwrap()
+                    .transition(VoiceSessionState::Executing);
+            }
+            TaskState::Verifying => {
+                state
+                    .voice_session
+                    .lock()
+                    .unwrap()
+                    .transition(VoiceSessionState::Verifying);
+            }
+            TaskState::AwaitingApproval
+            | TaskState::Verified
+            | TaskState::Partial
+            | TaskState::Failed
+            | TaskState::Cancelled => {
+                return Some(record);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    None
+}
+
+fn is_voice_dismiss_phrase(text: &str) -> bool {
+    let normalized: String = text
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|&c| c != '\'' && c != '\u{2019}')
+        .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    let trimmed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(
+        trimmed.as_str(),
+        "no" | "nope"
+            | "nothing"
+            | "nothing else"
+            | "no thanks"
+            | "no thank you"
+            | "thanks"
+            | "thank you"
+            | "done"
+            | "that is all"
+            | "thats all"
+            | "stop"
+            | "cancel"
+            | "never mind"
+            | "nevermind"
+            | "bye"
+            | "goodbye"
+    )
+}
+
+fn build_spoken_task_reply(record: &ServiceTaskRecord) -> String {
+    let truncate = |s: &str| -> String {
+        let cleaned = s.trim();
+        let mut out: String = cleaned.chars().take(240).collect();
+        if cleaned.chars().count() > 240 {
+            out.push_str("...");
+        }
+        out
+    };
+    match record.state {
+        TaskState::AwaitingApproval => {
+            if let Some(ap) = &record.pending_approval {
+                format!(
+                    "I need your approval before continuing: {}. Please approve or deny in the overlay.",
+                    truncate(&ap.summary)
+                )
+            } else {
+                "I need your approval before continuing. Please check the overlay or Control Center."
+                    .to_owned()
+            }
+        }
+        TaskState::Verified => {
+            if let Some(rep) = &record.report {
+                if !rep.summary.trim().is_empty() {
+                    return format!("Done. {} Anything else?", truncate(&rep.summary));
+                }
+            }
+            "Done. Anything else?".to_owned()
+        }
+        TaskState::Partial => {
+            if let Some(rep) = &record.report {
+                if let Some(q) = &rep.pending_question {
+                    return truncate(q);
+                }
+                if !rep.summary.trim().is_empty() {
+                    return format!("Partially completed. {} Anything else?", truncate(&rep.summary));
+                }
+            }
+            "I partially completed that. Would you like to try something else?".to_owned()
+        }
+        TaskState::Failed => {
+            if let Some(rep) = &record.report {
+                if !rep.summary.trim().is_empty() {
+                    return format!("I ran into an issue: {} Anything else?", truncate(&rep.summary));
+                }
+            }
+            "I couldn't complete that request. Would you like to try again?".to_owned()
+        }
+        TaskState::Cancelled => "Task cancelled.".to_owned(),
+        _ => "Working on your request.".to_owned(),
+    }
+}
+
+async fn speak_reply_best_effort(settings: &Settings, text: &str) {
+    let gw_err = match GatewayTtsAdapter::new(settings.base_url.clone(), settings.api_key.clone(), None)
+    {
+        Ok(gw) => match gw.synthesize(text).await {
+            Ok(_) => return,
+            Err(err) => err.to_string(),
+        },
+        Err(err) => err.to_string(),
+    };
+    if let Err(local_err) = LocalSystemTts.synthesize(text).await {
+        eprintln!("Voice TTS unavailable (gateway: {gw_err}; local: {local_err}).");
+    }
+}
+
+/// Launch or raise the single-instance native GTK3 Ambient Overlay when a wake phrase fires.
+/// Fails silently if no desktop display or Python/GTK3 runtime is available.
+fn present_native_ambient_overlay() {
+    let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("DISPLAY").is_some();
+    if !has_display {
+        eprintln!("Ambient Overlay skipped: no WAYLAND_DISPLAY or DISPLAY set.");
+        return;
+    }
+    let candidates = [
+        PathBuf::from("apps/forge-ui/native/ambient_overlay.py"),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent()?.parent()?.parent().map(|r| r.join("apps/forge-ui/native/ambient_overlay.py")))
+            .unwrap_or_default(),
+    ];
+    let Some(script) = candidates.into_iter().find(|p| p.is_file()) else {
+        eprintln!("Ambient Overlay script not found (expected apps/forge-ui/native/ambient_overlay.py).");
+        return;
+    };
+    match std::process::Command::new("python3")
+        .arg(&script)
+        .arg("--auto-hide")
+        .env_remove("API_KEY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(_) => eprintln!("Ambient Overlay launched ({}).", script.display()),
+        Err(err) => eprintln!("Could not launch Ambient Overlay: {err}"),
+    }
 }
 
 #[cfg(test)]
@@ -1370,5 +1727,63 @@ mod tests {
             .error
             .unwrap_or_default()
             .contains("concurrency limit reached"));
+    }
+
+    #[test]
+    fn voice_session_stop_immediately_disables_mic_even_when_busy() {
+        use std::sync::atomic::Ordering;
+
+        let state = Arc::new(ServiceState::new(
+            "secret-token".to_owned(),
+            "http://127.0.0.1:8080".to_owned(),
+            "llama-3.2-1b".to_owned(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        state.voice_busy.store(true, Ordering::SeqCst);
+        state
+            .voice_session
+            .lock()
+            .unwrap()
+            .start_listening(true)
+            .unwrap();
+
+        let stop_req = || IpcRequest {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: "req-stop".to_owned(),
+            auth_token: "secret-token".to_owned(),
+            kind: IpcRequestKind::VoiceSessionStop,
+            payload: serde_json::json!({}),
+        };
+
+        // First stop while busy+listening immediately ends mic capture (-> transcribing)
+        let first = state.handle_request(stop_req());
+        assert!(first.ok);
+        let first_overlay = first.data.unwrap()["overlay"].clone();
+        assert_eq!(first_overlay["state"], "transcribing");
+        assert_eq!(first_overlay["mic_active"], false);
+        assert!(state.voice_stop_recording.load(Ordering::SeqCst));
+
+        // Second stop while transcribing cancels immediately (-> idle)
+        let second = state.handle_request(stop_req());
+        assert!(second.ok);
+        let second_overlay = second.data.unwrap()["overlay"].clone();
+        assert_eq!(second_overlay["state"], "idle");
+        assert!(state.voice_cancel_requested.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn recognizes_voice_dismiss_phrases_and_builds_spoken_replies() {
+        assert!(super::is_voice_dismiss_phrase("No, thanks!"));
+        assert!(super::is_voice_dismiss_phrase("  That's all. "));
+        assert!(!super::is_voice_dismiss_phrase("Open Firefox"));
+
+        let verified_rec = ServiceTaskRecord {
+            task_id: "svc-1".to_owned(),
+            state: TaskState::Verified,
+            created_unix_seconds: 1,
+            pending_approval: None,
+            report: None,
+        };
+        assert!(super::build_spoken_task_reply(&verified_rec).contains("Anything else?"));
     }
 }
