@@ -2,11 +2,14 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
+use tracing::{debug, debug_span, warn};
+
+use crate::observability::format_error_chain;
 
 use super::protocol::{
     default_socket_path, default_token_path, read_auth_token, IpcRequest, IpcRequestKind,
@@ -51,6 +54,9 @@ impl IpcClient {
             std::process::id(),
             NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
         );
+        let span = debug_span!("ipc.client", request_id = %request_id, kind = ?kind);
+        let _enter = span.enter();
+        let started = Instant::now();
         let request = IpcRequest {
             protocol_version: IPC_PROTOCOL_VERSION,
             request_id: request_id.clone(),
@@ -69,6 +75,14 @@ impl IpcClient {
                 "Could not connect to ForgeOS service at {}. Start it with `forgeos service serve`.",
                 self.socket_path.display()
             )
+        }).inspect_err(|err| {
+            warn!(
+                socket = %self.socket_path.display(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %err,
+                error_chain = %format_error_chain(err),
+                "IPC client failed to connect to background service"
+            );
         })?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -79,7 +93,14 @@ impl IpcClient {
         let mut line = String::new();
         let n = reader
             .read_line(&mut line)
-            .context("Failed to read IPC response from ForgeOS service")?;
+            .context("Failed to read IPC response from ForgeOS service")
+            .inspect_err(|err| {
+                warn!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error = %err,
+                    "IPC client failed to read response"
+                );
+            })?;
         if n == 0 {
             bail!("ForgeOS service closed the IPC connection without responding");
         }
@@ -94,6 +115,11 @@ impl IpcClient {
                 response.protocol_version
             );
         }
+        debug!(
+            ok = response.ok,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "IPC client request completed"
+        );
         Ok(response)
     }
 

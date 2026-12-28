@@ -12,9 +12,11 @@ use std::{
 use anyhow::{bail, Context, Result};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
+use tracing::{debug, error, info_span, warn, Instrument};
 
 use crate::{
     model::provider::BoxFuture,
+    observability::{debug_payloads_enabled, format_error_chain, redact_url_for_log, truncate_for_debug},
     storage::{create_private_file, data_home_directory, ensure_private_directory},
 };
 
@@ -471,12 +473,15 @@ pub struct LocalSystemTts;
 
 impl TextToSpeech for LocalSystemTts {
     fn synthesize<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<AudioOutput>> {
+        let span = info_span!("voice.tts.local", chars = text.trim().chars().count());
         Box::pin(async move {
+            let started = Instant::now();
             let trimmed = text.trim();
             if trimmed.is_empty() || trimmed.len() > 1000 {
                 bail!("TTS text must be between 1 and 1000 bytes");
             }
             let Some(bin) = first_on_path(&["espeak-ng", "espeak", "spd-say"]) else {
+                warn!("No local TTS engine (espeak-ng, espeak, spd-say) found on PATH");
                 bail!("No local TTS engine (espeak-ng, espeak, spd-say) found on PATH");
             };
             let status = Command::new(bin)
@@ -485,13 +490,24 @@ impl TextToSpeech for LocalSystemTts {
                 .status()
                 .with_context(|| format!("Could not invoke local TTS backend '{bin}'"))?;
             if !status.success() {
+                warn!(
+                    backend = bin,
+                    status = %status,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Local TTS backend exited with non-zero status"
+                );
                 bail!("Local TTS backend '{bin}' exited with status {status}");
             }
+            debug!(
+                backend = bin,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Local TTS synthesis completed"
+            );
             Ok(AudioOutput {
                 spoken_chars: trimmed.chars().count(),
                 backend: bin.to_owned(),
             })
-        })
+        }.instrument(span))
     }
 }
 
@@ -543,7 +559,17 @@ struct TranscriptionResponse {
 
 impl SpeechToText for GatewaySttAdapter {
     fn transcribe<'a>(&'a self, audio: AudioInput) -> BoxFuture<'a, Result<Transcript>> {
+        let audio_bytes = audio.pcm_bytes.len();
+        let url = gateway_endpoint(&self.base_url, "v1/audio/transcriptions");
+        let safe_url = redact_url_for_log(&url);
+        let span = info_span!(
+            "voice.stt.gateway",
+            endpoint = %safe_url,
+            model = GATEWAY_AUDIO_MODEL,
+            audio_bytes,
+        );
         Box::pin(async move {
+            let started = Instant::now();
             if audio.pcm_bytes.is_empty() || audio.pcm_bytes.len() > MAX_STT_AUDIO_BYTES {
                 bail!("Audio payload must be between 1 and {MAX_STT_AUDIO_BYTES} bytes");
             }
@@ -554,7 +580,6 @@ impl SpeechToText for GatewaySttAdapter {
                 GATEWAY_AUDIO_MODEL,
                 self.language.as_deref(),
             );
-            let url = gateway_endpoint(&self.base_url, "v1/audio/transcriptions");
             let mut req = self
                 .client
                 .post(url)
@@ -569,7 +594,15 @@ impl SpeechToText for GatewaySttAdapter {
             let resp = req
                 .send()
                 .await
-                .context("Could not reach gateway STT endpoint (/v1/audio/transcriptions)")?;
+                .context("Could not reach gateway STT endpoint (/v1/audio/transcriptions)")
+                .inspect_err(|err| {
+                    error!(
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %err,
+                        error_chain = %format_error_chain(err),
+                        "Gateway STT HTTP request failed"
+                    );
+                })?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let snippet: String = resp
@@ -580,17 +613,34 @@ impl SpeechToText for GatewaySttAdapter {
                     .chars()
                     .take(200)
                     .collect();
+                error!(
+                    status = status.as_u16(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Gateway STT returned non-success HTTP status"
+                );
                 bail!("Gateway STT returned HTTP {status}: {snippet}");
             }
             let parsed: TranscriptionResponse = resp
                 .json()
                 .await
                 .context("Gateway STT returned invalid transcription JSON")?;
+            let text = parsed.text.trim().to_owned();
+            debug!(
+                transcript_chars = text.chars().count(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Gateway STT transcription completed"
+            );
+            if debug_payloads_enabled() && !text.is_empty() {
+                debug!(
+                    transcript_preview = %truncate_for_debug(&text, 160),
+                    "Gateway STT transcript preview (debug payloads enabled)"
+                );
+            }
             Ok(Transcript {
-                text: parsed.text.trim().to_owned(),
+                text,
                 editable: true,
             })
-        })
+        }.instrument(span))
     }
 }
 
@@ -658,12 +708,20 @@ impl GatewayTtsAdapter {
 
 impl TextToSpeech for GatewayTtsAdapter {
     fn synthesize<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<AudioOutput>> {
+        let url = gateway_endpoint(&self.base_url, "v1/audio/speech");
+        let safe_url = redact_url_for_log(&url);
+        let span = info_span!(
+            "voice.tts.gateway",
+            endpoint = %safe_url,
+            model = GATEWAY_AUDIO_MODEL,
+            chars = text.trim().chars().count(),
+        );
         Box::pin(async move {
+            let started = Instant::now();
             let trimmed = text.trim();
             if trimmed.is_empty() || trimmed.len() > 1000 {
                 bail!("TTS text must be between 1 and 1000 bytes");
             }
-            let url = gateway_endpoint(&self.base_url, "v1/audio/speech");
             let mut req = self.client.post(url).json(&serde_json::json!({
                 "model": GATEWAY_AUDIO_MODEL,
                 "input": trimmed,
@@ -674,7 +732,15 @@ impl TextToSpeech for GatewayTtsAdapter {
             let resp = req
                 .send()
                 .await
-                .context("Could not reach gateway TTS endpoint (/v1/audio/speech)")?;
+                .context("Could not reach gateway TTS endpoint (/v1/audio/speech)")
+                .inspect_err(|err| {
+                    warn!(
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %err,
+                        error_chain = %format_error_chain(err),
+                        "Gateway TTS HTTP request failed"
+                    );
+                })?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let snippet: String = resp
@@ -685,6 +751,11 @@ impl TextToSpeech for GatewayTtsAdapter {
                     .chars()
                     .take(200)
                     .collect();
+                warn!(
+                    status = status.as_u16(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Gateway TTS returned non-success HTTP status"
+                );
                 bail!("Gateway TTS returned HTTP {status}: {snippet}");
             }
             let wav_bytes = resp
@@ -694,6 +765,11 @@ impl TextToSpeech for GatewayTtsAdapter {
             if wav_bytes.is_empty() || wav_bytes.len() > MAX_TTS_AUDIO_BYTES {
                 bail!("Gateway TTS returned invalid audio size ({} bytes)", wav_bytes.len());
             }
+            debug!(
+                wav_bytes = wav_bytes.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Gateway TTS synthesis completed"
+            );
 
             if let Some(out_path) = &self.output_path {
                 if let Some(parent) = out_path.parent() {
@@ -742,7 +818,7 @@ impl TextToSpeech for GatewayTtsAdapter {
                 spoken_chars: trimmed.chars().count(),
                 backend: format!("gateway:{GATEWAY_AUDIO_MODEL} ({player})"),
             })
-        })
+        }.instrument(span))
     }
 }
 

@@ -18,6 +18,8 @@ services:
       XDG_DATA_HOME: "/data"
       XDG_RUNTIME_DIR: "/run/user/1000"
       PULSE_SERVER: "unix:/run/user/1000/pulse/native"
+      RUST_LOG: "${RUST_LOG:-forgeos_agent_cli=info,warn}"
+      FORGEOS_LOG_FORMAT: "${FORGEOS_LOG_FORMAT:-compact}"
     volumes:
       - forgeos-data:/data
       - ${XDG_RUNTIME_DIR:-/run/user/1000}/pipewire-0:/run/user/1000/pipewire-0

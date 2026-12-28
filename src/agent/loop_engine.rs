@@ -7,12 +7,14 @@ use std::{
 };
 
 use anyhow::Result;
+use tracing::{debug, error, info, info_span, warn, Instrument};
 
 use crate::{
     model::{
         protocol::{AgentChatMessage, GatewayResponseMeta},
         provider::{BoxFuture, EgressClass, ModelProvider, COMPACTION_CONTEXT_THRESHOLD},
     },
+    observability::{debug_payloads_enabled, format_error_chain, truncate_for_debug},
     skills::v2::SkillV2Body,
     trace::{ExecutionTrace, LifecycleStage, StageStatus},
 };
@@ -67,7 +69,65 @@ pub async fn run_agent_loop(
     budget: LoopBudget,
     cancelled: Arc<AtomicBool>,
 ) -> Result<AgentReport> {
+    let loop_span = info_span!(
+        "agent.loop",
+        task_id = %task_id,
+        provider_id = provider.provider_id(),
+        provider_kind = ?provider.kind(),
+        selected_skills = selected_skills.len(),
+    );
+    async move {
+        let report = run_agent_loop_inner(
+            task_id,
+            task,
+            selected_skills,
+            loaded_skill_bodies,
+            provider,
+            policy_gate,
+            executor,
+            verifier,
+            clarifier,
+            budget,
+            cancelled,
+        )
+        .await?;
+        info!(
+            final_state = ?report.final_state,
+            steps_executed = report.steps_executed,
+            replan_count = report.replan_count,
+            compactions_triggered = report.compactions_triggered,
+            tokens_used = report.tokens_used,
+            elapsed_ms = report.elapsed_ms,
+            reason = report.reason.as_deref().unwrap_or("none"),
+            "Agent loop finished"
+        );
+        Ok(report)
+    }
+    .instrument(loop_span)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_loop_inner(
+    task_id: String,
+    task: &str,
+    selected_skills: Vec<String>,
+    loaded_skill_bodies: &[SkillV2Body],
+    provider: &dyn ModelProvider,
+    policy_gate: &mut dyn ToolPolicyGate,
+    executor: &mut dyn ToolExecutor,
+    verifier: &dyn TaskVerifier,
+    clarifier: &mut dyn UserClarifier,
+    budget: LoopBudget,
+    cancelled: Arc<AtomicBool>,
+) -> Result<AgentReport> {
     let started = Instant::now();
+    info!(
+        max_steps = budget.max_steps,
+        max_wall_clock_secs = budget.max_wall_clock.as_secs(),
+        max_tokens = budget.max_total_tokens,
+        "Agent loop started"
+    );
     let mut trace = ExecutionTrace::new();
     let mut state_history = Vec::new();
     let mut audit_entries = Vec::new();
@@ -151,6 +211,7 @@ pub async fn run_agent_loop(
         }
 
         if steps_executed >= budget.max_steps {
+            warn!(max_steps = budget.max_steps, "Agent loop step budget exhausted");
             trace.record(
                 LifecycleStage::Execute,
                 StageStatus::Failed,
@@ -180,6 +241,11 @@ pub async fn run_agent_loop(
         }
 
         if started.elapsed() >= budget.max_wall_clock {
+            warn!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                max_wall_clock_secs = budget.max_wall_clock.as_secs(),
+                "Agent loop wall-clock budget exhausted"
+            );
             trace.record(
                 LifecycleStage::Execute,
                 StageStatus::Failed,
@@ -209,6 +275,11 @@ pub async fn run_agent_loop(
         }
 
         if tokens_used >= budget.max_total_tokens {
+            warn!(
+                tokens_used,
+                max_total_tokens = budget.max_total_tokens,
+                "Agent loop token budget exhausted"
+            );
             trace.record(
                 LifecycleStage::Execute,
                 StageStatus::Failed,
@@ -245,15 +316,21 @@ pub async fn run_agent_loop(
             format!("Step {steps_executed}: requesting next action from model"),
         );
 
+        let model_started = Instant::now();
+        let step_span = info_span!("agent.step", step = steps_executed);
         let turn = match provider
             .chat_with_tools(&messages, &tools, &egress_classes)
+            .instrument(step_span.clone())
             .await
         {
             Ok(turn) => turn,
             Err(err) => {
-                eprintln!(
-                    "Model provider error for task {}: {err}",
-                    report_ctx.task_id
+                error!(
+                    step = steps_executed,
+                    elapsed_ms = model_started.elapsed().as_millis() as u64,
+                    error = %err,
+                    error_chain = %format_error_chain(&err),
+                    "Model provider failed during planning"
                 );
                 trace.record(
                     LifecycleStage::Plan,
@@ -278,6 +355,25 @@ pub async fn run_agent_loop(
 
         if let Some(usage) = turn.usage {
             tokens_used = tokens_used.saturating_add(usage.total_tokens as u64);
+        }
+        info!(
+            step = steps_executed,
+            model_elapsed_ms = model_started.elapsed().as_millis() as u64,
+            tool_calls = turn.tool_calls.len(),
+            tokens_used,
+            routed_model = turn.meta.routed_model.as_deref().unwrap_or("default"),
+            route_reason = turn.meta.route_reason.as_deref().unwrap_or("none"),
+            context_tokens = turn.meta.context_tokens.unwrap_or(0),
+            "Model planning turn completed"
+        );
+        if debug_payloads_enabled() {
+            if let Some(text) = turn.content.as_deref() {
+                debug!(
+                    step = steps_executed,
+                    content_preview = %truncate_for_debug(text, 200),
+                    "Model response preview (debug payloads enabled)"
+                );
+            }
         }
         if turn.meta != GatewayResponseMeta::default() {
             if let Some(routed) = &turn.meta.routed_model {
@@ -412,6 +508,14 @@ pub async fn run_agent_loop(
             Ok(call) => call,
             Err(err) => {
                 invalid_calls += 1;
+                warn!(
+                    step = steps_executed,
+                    tool = %raw_call.function.name,
+                    invalid_calls,
+                    max_invalid_calls = budget.max_invalid_tool_calls,
+                    error = %err,
+                    "Rejected invalid tool call from model"
+                );
                 trace.record(
                     LifecycleStage::Authorize,
                     StageStatus::Denied,
@@ -639,6 +743,13 @@ pub async fn run_agent_loop(
                 );
             }
             AuditDecision::DeniedByPolicy | AuditDecision::DeniedByUser => {
+                warn!(
+                    step = steps_executed,
+                    primitive = validated.primitive_name(),
+                    risk_level = ?risk,
+                    decision = ?decision,
+                    "Tool call denied"
+                );
                 trace.record(
                     LifecycleStage::Authorize,
                     StageStatus::Denied,
@@ -714,10 +825,24 @@ pub async fn run_agent_loop(
 
         // 3. Execute validated and authorized primitive.
         state_history.push(TaskState::Executing);
-        match executor.execute(&validated).await {
+        let exec_started = Instant::now();
+        let exec_span = info_span!(
+            "tool.execute",
+            step = steps_executed,
+            primitive = validated.primitive_name(),
+            risk_level = ?risk,
+        );
+        match executor.execute(&validated).instrument(exec_span).await {
             Ok(output) => {
                 consecutive_errors = 0;
                 executed_calls.push(validated.clone());
+                info!(
+                    step = steps_executed,
+                    primitive = validated.primitive_name(),
+                    verified = output.verified,
+                    elapsed_ms = exec_started.elapsed().as_millis() as u64,
+                    "Tool executed successfully"
+                );
                 if let Some(class) = output.egress_class {
                     if !egress_classes.contains(&class) {
                         egress_classes.push(class);
@@ -748,6 +873,16 @@ pub async fn run_agent_loop(
             }
             Err(err) => {
                 consecutive_errors += 1;
+                error!(
+                    step = steps_executed,
+                    primitive = validated.primitive_name(),
+                    consecutive_errors,
+                    max_consecutive_errors = budget.max_consecutive_errors,
+                    elapsed_ms = exec_started.elapsed().as_millis() as u64,
+                    error = %err,
+                    error_chain = %format_error_chain(&err),
+                    "Tool execution failed"
+                );
                 trace.record(
                     LifecycleStage::Execute,
                     StageStatus::Failed,

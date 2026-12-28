@@ -7,12 +7,15 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tracing::{debug, error, info, info_span, warn};
+
+use crate::observability::format_error_chain;
 
 use super::{
     client::IpcClient,
@@ -44,6 +47,13 @@ pub async fn serve_ui_bridge(host: &str, port: u16, ui_dist_dir: PathBuf) -> Res
     });
 
     let display_host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
+    info!(
+        bind_addr = %addr,
+        ui_url = %format!("http://{display_host}:{port}"),
+        overlay_url = %format!("http://{display_host}:{port}/overlay"),
+        dist_dir = %ui_dist_dir.display(),
+        "ForgeOS Control Center UI bridge listening"
+    );
     eprintln!(
         "ForgeOS Control Center UI available at http://{display_host}:{port} (Ambient Overlay at http://{display_host}:{port}/overlay; listening on {addr}; Ctrl+C to stop)."
     );
@@ -53,22 +63,30 @@ pub async fn serve_ui_bridge(host: &str, port: u16, ui_dist_dir: PathBuf) -> Res
             Ok((stream, _peer)) => {
                 let dist = ui_dist_dir.clone();
                 tokio::task::spawn_blocking(move || {
-                    let _ = handle_http_connection(stream, &dist);
+                    if let Err(err) = handle_http_connection(stream, &dist) {
+                        warn!(
+                            error = %err,
+                            error_chain = %format_error_chain(&err),
+                            "UI bridge HTTP connection failed"
+                        );
+                    }
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             Err(err) => {
-                eprintln!("UI bridge accept error: {err}");
+                warn!(error = %err, "UI bridge accept error");
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
     }
+    info!("ForgeOS Control Center UI bridge stopped cleanly");
     Ok(())
 }
 
 fn handle_http_connection(mut stream: TcpStream, dist_dir: &Path) -> Result<()> {
+    let started = Instant::now();
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -85,19 +103,32 @@ fn handle_http_connection(mut stream: TcpStream, dist_dir: &Path) -> Result<()> 
     let method = parts.next().unwrap_or_default();
     let path = parts.next().unwrap_or_default();
 
+    let span = info_span!("ui_bridge.http", method = method, path = path);
+    let _enter = span.enter();
+
     // Enforce local Host header to mitigate DNS rebinding.
     let mut host_ok = false;
+    let mut raw_host = "";
     for line in req_str.lines().skip(1) {
         if line.is_empty() {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("host") && is_allowed_host(v) {
-                host_ok = true;
+            if k.eq_ignore_ascii_case("host") {
+                raw_host = v.trim();
+                if is_allowed_host(v) {
+                    host_ok = true;
+                }
             }
         }
     }
     if !host_ok {
+        warn!(
+            host = raw_host,
+            status = 403u16,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Rejected UI bridge request with non-loopback Host header"
+        );
         return write_response(
             &mut stream,
             "403 Forbidden",
@@ -109,13 +140,27 @@ fn handle_http_connection(mut stream: TcpStream, dist_dir: &Path) -> Result<()> 
     match (method, path) {
         ("GET", p) if resolve_static_asset(p).is_some() => {
             let (filename, content_type) = resolve_static_asset(p).unwrap();
-            serve_static(&mut stream, &dist_dir.join(filename), content_type)
+            let asset_path = dist_dir.join(filename);
+            let res = serve_static(&mut stream, &asset_path, content_type);
+            debug!(
+                asset = filename,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                ok = res.is_ok(),
+                "Served static UI asset"
+            );
+            res
         }
         ("POST", "/api/ipc") => {
             let body = req_str.split("\r\n\r\n").nth(1).unwrap_or_default();
             let parsed: BridgeRequest = match serde_json::from_str(body.trim()) {
                 Ok(r) => r,
                 Err(err) => {
+                    warn!(
+                        error = %err,
+                        status = 400u16,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "Invalid /api/ipc bridge payload"
+                    );
                     let msg = json!({ "ok": false, "error": format!("Invalid bridge payload: {err}") });
                     return write_response(
                         &mut stream,
@@ -127,6 +172,12 @@ fn handle_http_connection(mut stream: TcpStream, dist_dir: &Path) -> Result<()> 
             };
             // Never allow browser JS to shut down the background service implicitly.
             if parsed.kind == IpcRequestKind::ServiceShutdown {
+                warn!(
+                    ipc_kind = ?parsed.kind,
+                    status = 403u16,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Blocked browser attempt to call service.shutdown"
+                );
                 return write_response(
                     &mut stream,
                     "403 Forbidden",
@@ -134,12 +185,40 @@ fn handle_http_connection(mut stream: TcpStream, dist_dir: &Path) -> Result<()> 
                     br#"{"ok":false,"error":"service.shutdown is restricted to the CLI"}"#,
                 );
             }
-            match IpcClient::connect_default().and_then(|c| c.send(parsed.kind, parsed.payload)) {
+            let kind = parsed.kind;
+            match IpcClient::connect_default().and_then(|c| c.send(kind, parsed.payload)) {
                 Ok(resp) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    if !resp.ok {
+                        warn!(
+                            ipc_kind = ?kind,
+                            request_id = %resp.request_id,
+                            status = 200u16,
+                            elapsed_ms,
+                            ipc_error = resp.error.as_deref().unwrap_or("unknown"),
+                            "IPC bridge call returned application error"
+                        );
+                    } else {
+                        debug!(
+                            ipc_kind = ?kind,
+                            request_id = %resp.request_id,
+                            status = 200u16,
+                            elapsed_ms,
+                            "IPC bridge call succeeded"
+                        );
+                    }
                     let bytes = serde_json::to_vec(&resp)?;
                     write_response(&mut stream, "200 OK", "application/json", &bytes)
                 }
                 Err(err) => {
+                    error!(
+                        ipc_kind = ?kind,
+                        status = 503u16,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %err,
+                        error_chain = %format_error_chain(&err),
+                        "IPC bridge could not reach background service"
+                    );
                     let msg = json!({ "ok": false, "error": err.to_string() });
                     write_response(
                         &mut stream,
@@ -150,12 +229,19 @@ fn handle_http_connection(mut stream: TcpStream, dist_dir: &Path) -> Result<()> 
                 }
             }
         }
-        _ => write_response(
-            &mut stream,
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            b"Not found",
-        ),
+        _ => {
+            debug!(
+                status = 404u16,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "UI bridge route not found"
+            );
+            write_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                b"Not found",
+            )
+        }
     }
 }
 

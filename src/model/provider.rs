@@ -1,10 +1,18 @@
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    time::{Duration, Instant},
+};
 
 use anyhow::{bail, Context, Result};
 use reqwest::{Client, Url};
 use serde::Serialize;
+use tracing::{debug, error, info, info_span, warn, Instrument};
 
-use crate::config::{GatewayIdentity, Settings};
+use crate::{
+    config::{GatewayIdentity, Settings},
+    observability::{debug_payloads_enabled, format_error_chain, redact_url_for_log, truncate_for_debug},
+};
 
 use super::protocol::{
     AgentChatMessage, GatewayResponseMeta, RawFunctionCall, RawToolCall, TokenUsage,
@@ -227,9 +235,23 @@ impl ModelProvider for OpenAiCompatibleProvider {
         tools: &'a [ToolDefinition],
         egress_classes: &'a [EgressClass],
     ) -> BoxFuture<'a, Result<ProviderTurn>> {
+        let span = info_span!(
+            "model.chat_with_tools",
+            provider_id = %self.provider_id,
+            model = %self.model,
+            messages_count = messages.len(),
+            tools_count = tools.len(),
+        );
         Box::pin(async move {
-            self.egress_policy.check(self.kind, egress_classes)?;
-            self.check_cloud_host_allowlist()?;
+            let started = Instant::now();
+            if let Err(err) = self.egress_policy.check(self.kind, egress_classes) {
+                warn!(error = %err, "Blocked model request by egress policy");
+                return Err(err);
+            }
+            if let Err(err) = self.check_cloud_host_allowlist() {
+                warn!(error = %err, "Blocked model request by cloud host allowlist");
+                return Err(err);
+            }
             let redacted_messages;
             let outgoing_messages = if self.kind == ProviderKind::CloudRemote {
                 redacted_messages = redact_messages_for_cloud_egress(messages);
@@ -247,15 +269,31 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 stream: false,
             };
             let url = self.endpoint("v1/chat/completions")?;
+            let safe_url = redact_url_for_log(&url);
             let req = self.apply_gateway_headers(self.authorize(self.client.post(url.clone()).json(&request)));
             let response = req
                 .send()
                 .await
-                .context("Could not reach the configured model provider")?;
+                .context("Could not reach the configured model provider")
+                .inspect_err(|err| {
+                    error!(
+                        endpoint = %safe_url,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %err,
+                        error_chain = %format_error_chain(err),
+                        "Model provider HTTP request failed"
+                    );
+                })?;
             if !response.status().is_success() {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
                 if !tools.is_empty() && is_tool_format_server_error(status.as_u16(), &body) {
+                    warn!(
+                        endpoint = %safe_url,
+                        status = status.as_u16(),
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "Native tool-calling failed with grammar/tool error; retrying with JSON tool fallback"
+                    );
                     // Fallback for small local llama.cpp models whose output fails strict PEG tool parsing:
                     // retry without native `tools` and parse a single JSON tool call from plain text.
                     let fallback_messages = build_json_tool_fallback_messages(outgoing_messages, tools);
@@ -295,6 +333,13 @@ impl ModelProvider for OpenAiCompatibleProvider {
                                 }
                             }
                         }
+                        info!(
+                            endpoint = %safe_url,
+                            fallback = true,
+                            tool_calls = tool_calls.len(),
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "Model JSON tool-call fallback succeeded"
+                        );
                         return Ok(ProviderTurn {
                             content,
                             tool_calls,
@@ -302,8 +347,26 @@ impl ModelProvider for OpenAiCompatibleProvider {
                             meta: fb_meta,
                         });
                     }
+                    warn!(
+                        endpoint = %safe_url,
+                        fallback_status = fb_resp.status().as_u16(),
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "Model JSON tool-call fallback also returned non-success status"
+                    );
                 }
                 let snippet: String = body.trim().chars().take(240).collect();
+                error!(
+                    endpoint = %safe_url,
+                    status = status.as_u16(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Model provider returned non-success HTTP status"
+                );
+                if debug_payloads_enabled() && !snippet.is_empty() {
+                    debug!(
+                        body_preview = %truncate_for_debug(&snippet, 240),
+                        "Model provider error body preview"
+                    );
+                }
                 if snippet.is_empty() {
                     bail!("Model provider '{}' returned HTTP {status}", self.provider_id);
                 }
@@ -312,28 +375,49 @@ impl ModelProvider for OpenAiCompatibleProvider {
                     self.provider_id
                 );
             }
+            let status = response.status().as_u16();
             let mut meta = extract_gateway_meta(response.headers());
             let parsed: ToolChatResponse = response
                 .json()
                 .await
-                .context("Model provider returned an invalid tool-calling response")?;
+                .context("Model provider returned an invalid tool-calling response")
+                .inspect_err(|err| {
+                    error!(
+                        endpoint = %safe_url,
+                        status,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %err,
+                        error_chain = %format_error_chain(err),
+                        "Failed to deserialize model tool-calling response"
+                    );
+                })?;
             let choice = parsed
                 .choices
                 .into_iter()
                 .next()
                 .context("Model provider returned no choices")?;
             meta.finish_reason = choice.finish_reason;
+            debug!(
+                endpoint = %safe_url,
+                status,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                tool_calls = choice.message.tool_calls.len(),
+                finish_reason = meta.finish_reason.as_deref().unwrap_or("none"),
+                "Model chat_with_tools succeeded"
+            );
             Ok(ProviderTurn {
                 content: choice.message.content,
                 tool_calls: choice.message.tool_calls,
                 usage: parsed.usage,
                 meta,
             })
-        })
+        }.instrument(span))
     }
 
     fn compact_session(&self) -> BoxFuture<'_, Result<bool>> {
+        let span = info_span!("model.compact_session", provider_id = %self.provider_id);
         Box::pin(async move {
+            let started = Instant::now();
             let (Some(session_id), Some(user_id)) =
                 (&self.gateway.session_id, &self.gateway.user_id)
             else {
@@ -346,6 +430,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 return Ok(false);
             }
             let url = self.endpoint(&format!("v1/sessions/{session_id}/compact"))?;
+            let safe_url = redact_url_for_log(&url);
             let mut req = self.authorize(self.client.post(url).header("X-User-Id", user_id));
             if let Some(app_id) = &self.gateway.app_id {
                 req = req.header("X-App-Id", app_id);
@@ -353,9 +438,25 @@ impl ModelProvider for OpenAiCompatibleProvider {
             let resp = req
                 .send()
                 .await
-                .context("Could not reach gateway session compaction endpoint")?;
-            Ok(resp.status().is_success())
-        })
+                .context("Could not reach gateway session compaction endpoint")
+                .inspect_err(|err| {
+                    warn!(
+                        endpoint = %safe_url,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %err,
+                        "Gateway session compaction request failed"
+                    );
+                })?;
+            let ok = resp.status().is_success();
+            info!(
+                endpoint = %safe_url,
+                status = resp.status().as_u16(),
+                ok,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Gateway session compaction completed"
+            );
+            Ok(ok)
+        }.instrument(span))
     }
 }
 

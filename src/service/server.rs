@@ -13,8 +13,10 @@ use std::{
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::json;
+use tracing::{debug, error, info, info_span, warn, Instrument};
 
 use crate::{
+    observability::format_error_chain,
     agent::{
         audit::{append_audit_entries, AuditDecision},
         loop_engine::{
@@ -185,14 +187,48 @@ impl ServiceState {
 
         let state_ref = Arc::clone(self);
         let tid = task_id.clone();
-        tokio::spawn(async move {
-            run_service_task(state_ref, tid, payload, cancelled, approval_response).await;
-        });
+        let task_span = info_span!("service.task", task_id = %tid);
+        info!(task_id = %tid, "Submitted background service task");
+        tokio::spawn(
+            async move {
+                run_service_task(state_ref, tid, payload, cancelled, approval_response).await;
+            }
+            .instrument(task_span),
+        );
         Ok(task_id)
     }
 
     pub fn handle_request(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
+        let started = Instant::now();
+        let kind = req.kind;
+        let span = info_span!("ipc.request", request_id = %req.request_id, kind = ?kind);
+        let _enter = span.enter();
+        let resp = self.handle_request_inner(req);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if !resp.ok {
+            warn!(
+                ok = false,
+                elapsed_ms,
+                error = resp.error.as_deref().unwrap_or("unknown"),
+                "IPC request returned error"
+            );
+        } else if matches!(
+            kind,
+            IpcRequestKind::Health
+                | IpcRequestKind::TaskStatus
+                | IpcRequestKind::VoiceStatus
+                | IpcRequestKind::DashboardSnapshot
+        ) {
+            debug!(ok = true, elapsed_ms, "IPC request completed");
+        } else {
+            info!(ok = true, elapsed_ms, "IPC request completed");
+        }
+        resp
+    }
+
+    fn handle_request_inner(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
         if !constant_time_eq(req.auth_token.as_bytes(), self.auth_token.as_bytes()) {
+            warn!("Rejected unauthorized IPC request");
             return IpcResponse::err(req.request_id, "Unauthorized IPC request");
         }
 
@@ -561,9 +597,20 @@ async fn run_service_task(
     cancelled: Arc<AtomicBool>,
     approval_response: Arc<Mutex<Option<ApprovalAction>>>,
 ) {
+    let started = Instant::now();
+    info!(
+        cloud_opt_in = payload.cloud_opt_in.unwrap_or(false),
+        max_steps = payload.max_steps.unwrap_or(12),
+        "Starting background service task"
+    );
     let settings = match Settings::from_values(&state.llama_url, &state.model) {
         Ok(s) => s,
         Err(err) => {
+            error!(
+                error = %err,
+                error_chain = %format_error_chain(&err),
+                "Background task failed due to invalid model settings"
+            );
             mark_task_failed(&state, &task_id, format!("Invalid model settings: {err}"));
             return;
         }
@@ -580,6 +627,11 @@ async fn run_service_task(
     let provider = match OpenAiCompatibleProvider::new(settings, egress_policy) {
         Ok(p) => p,
         Err(err) => {
+            error!(
+                error = %err,
+                error_chain = %format_error_chain(&err),
+                "Background task failed to initialize model provider"
+            );
             mark_task_failed(&state, &task_id, format!("Provider init failed: {err}"));
             return;
         }
@@ -662,7 +714,21 @@ async fn run_service_task(
     .await
     {
         Ok(report) => {
-            let _ = append_audit_entries(&report.audit_entries);
+            if let Err(err) = append_audit_entries(&report.audit_entries) {
+                warn!(
+                    error = %err,
+                    error_chain = %format_error_chain(&err),
+                    "Failed to persist audit entries for background task"
+                );
+            }
+            info!(
+                final_state = ?report.final_state,
+                steps_executed = report.steps_executed,
+                tokens_used = report.tokens_used,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                reason = report.reason.as_deref().unwrap_or("none"),
+                "Background service task finished"
+            );
             let mut tasks = state.tasks.lock().unwrap();
             if let Some(managed) = tasks.get_mut(&task_id) {
                 managed.record.state = report.final_state;
@@ -671,6 +737,12 @@ async fn run_service_task(
             }
         }
         Err(err) => {
+            error!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %err,
+                error_chain = %format_error_chain(&err),
+                "Background service task returned unhandled error"
+            );
             mark_task_failed(&state, &task_id, err.to_string());
         }
     }
@@ -1165,6 +1237,11 @@ pub async fn serve_uds(config: ServiceConfig, shutdown: Arc<AtomicBool>) -> Resu
         run_background_wake_loop(wake_state, wake_shutdown).await;
     });
 
+    info!(
+        socket = %config.socket_path.display(),
+        pid = std::process::id(),
+        "ForgeOS background service listening"
+    );
     eprintln!(
         "ForgeOS background service listening on {} (pid {}).",
         config.socket_path.display(),
@@ -1186,18 +1263,30 @@ pub async fn serve_uds(config: ServiceConfig, shutdown: Arc<AtomicBool>) -> Resu
                     let response = match reader.read_line(&mut line) {
                         Ok(0) => return,
                         Ok(n) if n > MAX_IPC_MESSAGE_BYTES => {
+                            warn!(bytes = n, "IPC request exceeded maximum byte limit");
                             IpcResponse::err("unknown", "IPC request exceeds maximum byte limit")
                         }
                         Ok(_) => match parse_request_line(line.trim()) {
                             Ok(req) => state_ref.handle_request(req),
-                            Err(err) => IpcResponse::err("unknown", err.to_string()),
+                            Err(err) => {
+                                warn!(error = %err, "Failed to parse IPC request frame");
+                                IpcResponse::err("unknown", err.to_string())
+                            }
                         },
-                        Err(err) => IpcResponse::err("unknown", format!("IPC read error: {err}")),
+                        Err(err) => {
+                            warn!(error = %err, "IPC socket read error");
+                            IpcResponse::err("unknown", format!("IPC read error: {err}"))
+                        }
                     };
                     if let Ok(mut bytes) = serde_json::to_vec(&response) {
                         bytes.push(b'\n');
-                        let _ = stream.write_all(&bytes);
-                        let _ = stream.flush();
+                        if let Err(err) = stream.write_all(&bytes).and_then(|_| stream.flush()) {
+                            warn!(
+                                request_id = %response.request_id,
+                                error = %err,
+                                "Failed to write IPC response to client"
+                            );
+                        }
                     }
                 });
             }
@@ -1205,7 +1294,7 @@ pub async fn serve_uds(config: ServiceConfig, shutdown: Arc<AtomicBool>) -> Resu
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             Err(err) => {
-                eprintln!("IPC accept error: {err}");
+                warn!(error = %err, "IPC accept error");
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
@@ -1213,6 +1302,7 @@ pub async fn serve_uds(config: ServiceConfig, shutdown: Arc<AtomicBool>) -> Resu
 
     let _ = fs::remove_file(&config.socket_path);
     let _ = fs::remove_file(&config.token_path);
+    info!("ForgeOS background service stopped cleanly");
     eprintln!("ForgeOS background service stopped cleanly.");
     Ok(())
 }
@@ -1266,12 +1356,17 @@ async fn run_push_to_talk_capture(state: Arc<ServiceState>) {
     let audio = match rec {
         Ok(Ok(a)) => a,
         Ok(Err(err)) => {
-            eprintln!("Push-to-talk capture error: {err}");
+            error!(
+                error = %err,
+                error_chain = %format_error_chain(&err),
+                "Push-to-talk audio capture failed"
+            );
             state.voice_session.lock().unwrap().transition(VoiceSessionState::Error);
             state.voice_busy.store(false, Ordering::SeqCst);
             return;
         }
-        Err(_) => {
+        Err(err) => {
+            error!(error = %err, "Push-to-talk capture worker task panicked or cancelled");
             state.voice_session.lock().unwrap().stop();
             state.voice_busy.store(false, Ordering::SeqCst);
             return;
@@ -1307,7 +1402,11 @@ async fn run_push_to_talk_capture(state: Arc<ServiceState>) {
             state.voice_session.lock().unwrap().transition(VoiceSessionState::Idle);
         }
         Err(err) => {
-            eprintln!("Push-to-talk STT error: {err}");
+            error!(
+                error = %err,
+                error_chain = %format_error_chain(&err),
+                "Push-to-talk STT transcription failed"
+            );
             state.voice_session.lock().unwrap().transition(VoiceSessionState::Error);
         }
     }
@@ -1470,11 +1569,14 @@ async fn run_background_wake_loop(state: Arc<ServiceState>, shutdown: Arc<Atomic
                 cloud_opt_in: Some(false),
             }) {
                 Ok(task_id) => {
-                    eprintln!("Wake phrase triggered background task {task_id}.");
+                    info!(task_id = %task_id, "Wake phrase triggered background task");
                     Some(task_id)
                 }
                 Err(err) => {
-                    eprintln!("Wake phrase task rejected by service resource limit: {err}");
+                    warn!(
+                        error = %err,
+                        "Wake phrase task rejected by service resource limit"
+                    );
                     speak_and_display(
                         &state,
                         &settings,
@@ -1593,9 +1695,27 @@ async fn capture_voice_turn(
     match cmd_clip {
         Ok(Ok(cmd_audio)) => match stt.transcribe(cmd_audio).await {
             Ok(t) => Some(t.text),
-            Err(_) => None,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    error_chain = %format_error_chain(&err),
+                    "Voice turn STT transcription failed"
+                );
+                None
+            }
         },
-        _ => None,
+        Ok(Err(err)) => {
+            warn!(
+                error = %err,
+                error_chain = %format_error_chain(&err),
+                "Voice turn audio capture failed"
+            );
+            None
+        }
+        Err(err) => {
+            warn!(error = %err, "Voice turn capture task join failed");
+            None
+        }
     }
 }
 
@@ -1736,12 +1856,17 @@ async fn speak_reply_best_effort(settings: &Settings, text: &str) {
     {
         Ok(gw) => match gw.synthesize(text).await {
             Ok(_) => return,
-            Err(err) => err.to_string(),
+            Err(err) => format_error_chain(&err),
         },
-        Err(err) => err.to_string(),
+        Err(err) => format_error_chain(&err),
     };
+    warn!(gateway_error = %gw_err, "Gateway TTS failed; falling back to local TTS");
     if let Err(local_err) = LocalSystemTts.synthesize(text).await {
-        eprintln!("Voice TTS unavailable (gateway: {gw_err}; local: {local_err}).");
+        warn!(
+            gateway_error = %gw_err,
+            local_error = %format_error_chain(&local_err),
+            "Voice TTS unavailable on both gateway and local backends"
+        );
     }
 }
 
@@ -1751,7 +1876,7 @@ fn present_native_ambient_overlay() {
     let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some()
         || std::env::var_os("DISPLAY").is_some();
     if !has_display {
-        eprintln!("Ambient Overlay skipped: no WAYLAND_DISPLAY or DISPLAY set.");
+        debug!("Ambient Overlay skipped: no WAYLAND_DISPLAY or DISPLAY set");
         return;
     }
     let candidates = [
@@ -1762,7 +1887,7 @@ fn present_native_ambient_overlay() {
             .unwrap_or_default(),
     ];
     let Some(script) = candidates.into_iter().find(|p| p.is_file()) else {
-        eprintln!("Ambient Overlay script not found (expected apps/forge-ui/native/ambient_overlay.py).");
+        debug!("Ambient Overlay script not found (expected apps/forge-ui/native/ambient_overlay.py)");
         return;
     };
     match std::process::Command::new("python3")
@@ -1773,8 +1898,8 @@ fn present_native_ambient_overlay() {
         .stdout(std::process::Stdio::null())
         .spawn()
     {
-        Ok(_) => eprintln!("Ambient Overlay launched ({}).", script.display()),
-        Err(err) => eprintln!("Could not launch Ambient Overlay: {err}"),
+        Ok(_) => info!(script = %script.display(), "Ambient Overlay launched"),
+        Err(err) => warn!(script = %script.display(), error = %err, "Could not launch Ambient Overlay"),
     }
 }
 

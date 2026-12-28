@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context, Result};
@@ -17,8 +17,12 @@ use tokio::{
     process::Command,
     time::timeout,
 };
+use tracing::{debug, error, info_span, Instrument};
 
-use crate::storage::{create_private_file, data_home_directory, ensure_private_directory};
+use crate::{
+    observability::format_error_chain,
+    storage::{create_private_file, data_home_directory, ensure_private_directory},
+};
 
 const MCP_FORMAT_VERSION: u32 = 1;
 const MAX_MCP_CONFIG_BYTES: usize = 64 * 1024;
@@ -133,19 +137,47 @@ pub fn get_server(name: &str) -> Result<McpServerConfig> {
 }
 
 pub async fn list_tools(server: &McpServerConfig) -> Result<Vec<McpToolInfo>> {
-    let result = timeout(
-        MCP_REQUEST_TIMEOUT,
-        execute_rpc(&server.transport, "tools/list", json!({})),
-    )
+    let transport_kind = match &server.transport {
+        McpTransport::Stdio { .. } => "stdio",
+        McpTransport::Http { .. } => "http",
+    };
+    let span = info_span!(
+        "mcp.tools",
+        server = %server.name,
+        transport = transport_kind,
+    );
+    async move {
+        let started = Instant::now();
+        let result = timeout(
+            MCP_REQUEST_TIMEOUT,
+            execute_rpc(&server.transport, "tools/list", json!({})),
+        )
+        .await
+        .context("MCP tools/list timed out")
+        .and_then(|inner| inner)
+        .inspect_err(|err| {
+            error!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %err,
+                error_chain = %format_error_chain(err),
+                "MCP tools/list failed"
+            );
+        })?;
+        let tools_val = result
+            .get("tools")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let tools: Vec<McpToolInfo> =
+            serde_json::from_value(tools_val).context("Invalid MCP tools/list response")?;
+        debug!(
+            tools_count = tools.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "MCP tools/list succeeded"
+        );
+        Ok(tools)
+    }
+    .instrument(span)
     .await
-    .context("MCP tools/list timed out")??;
-    let tools_val = result
-        .get("tools")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    let tools: Vec<McpToolInfo> =
-        serde_json::from_value(tools_val).context("Invalid MCP tools/list response")?;
-    Ok(tools)
 }
 
 pub async fn call_tool(
@@ -156,19 +188,48 @@ pub async fn call_tool(
     if !arguments.is_object() {
         bail!("MCP tool arguments must be a JSON object");
     }
-    timeout(
-        MCP_REQUEST_TIMEOUT,
-        execute_rpc(
-            &server.transport,
-            "tools/call",
-            json!({
-                "name": tool_name,
-                "arguments": arguments
-            }),
-        ),
-    )
+    let transport_kind = match &server.transport {
+        McpTransport::Stdio { .. } => "stdio",
+        McpTransport::Http { .. } => "http",
+    };
+    let span = info_span!(
+        "mcp.call",
+        server = %server.name,
+        tool = tool_name,
+        transport = transport_kind,
+    );
+    async move {
+        let started = Instant::now();
+        let res = timeout(
+            MCP_REQUEST_TIMEOUT,
+            execute_rpc(
+                &server.transport,
+                "tools/call",
+                json!({
+                    "name": tool_name,
+                    "arguments": arguments
+                }),
+            ),
+        )
+        .await
+        .context("MCP tools/call timed out")
+        .and_then(|inner| inner);
+        match &res {
+            Ok(_) => debug!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "MCP tools/call succeeded"
+            ),
+            Err(err) => error!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %err,
+                error_chain = %format_error_chain(err),
+                "MCP tools/call failed"
+            ),
+        }
+        res
+    }
+    .instrument(span)
     .await
-    .context("MCP tools/call timed out")?
 }
 
 async fn execute_rpc(transport: &McpTransport, method: &str, params: Value) -> Result<Value> {

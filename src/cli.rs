@@ -69,6 +69,14 @@ use crate::{
 
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
+    let tracing_mode = match &cli.command {
+        Command::Ui { .. }
+        | Command::Service {
+            action: ServiceCommand::Serve,
+        } => crate::observability::TracingMode::Daemon,
+        _ => crate::observability::TracingMode::Cli,
+    };
+    crate::observability::init_tracing(tracing_mode);
     match cli.command {
         Command::CheckModel => {
             let model = ModelClient::new(Settings::from_values(&cli.llama_url, &cli.model)?)?;
