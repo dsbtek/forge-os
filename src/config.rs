@@ -581,6 +581,12 @@ impl Settings {
     }
 }
 
+pub fn is_local_model_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("host.docker.internal")
+        || matches!(host.parse::<IpAddr>(), Ok(address) if address.is_loopback())
+}
+
 fn validate_base_url(raw_url: &str) -> Result<Url> {
     let mut url =
         Url::parse(raw_url).context("LLAMA_BASE_URL must be an absolute HTTP or HTTPS URL")?;
@@ -598,9 +604,7 @@ fn validate_base_url(raw_url: &str) -> Result<Url> {
     }
 
     let host = url.host_str().unwrap_or_default();
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
-        || matches!(host.parse::<IpAddr>(), Ok(address) if address.is_loopback());
-    if url.scheme() == "http" && !is_loopback {
+    if url.scheme() == "http" && !is_local_model_host(host) {
         anyhow::bail!("Use HTTPS for a non-loopback LLAMA_BASE_URL");
     }
 
@@ -626,6 +630,7 @@ mod tests {
     fn allows_http_loopback_model_server() {
         assert!(validate_base_url("http://127.0.0.1:8080").is_ok());
         assert!(validate_base_url("http://localhost:8080").is_ok());
+        assert!(validate_base_url("http://host.docker.internal:8080").is_ok());
     }
 
     #[test]

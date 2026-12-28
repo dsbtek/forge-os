@@ -1,4 +1,4 @@
-use std::{future::Future, net::IpAddr, pin::Pin, time::Duration};
+use std::{future::Future, pin::Pin, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use reqwest::{Client, Url};
@@ -500,9 +500,7 @@ pub fn extract_gateway_meta(headers: &reqwest::header::HeaderMap) -> GatewayResp
 
 pub fn classify_endpoint(url: &Url) -> ProviderKind {
     let host = url.host_str().unwrap_or_default();
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
-        || matches!(host.parse::<IpAddr>(), Ok(address) if address.is_loopback());
-    if is_loopback {
+    if crate::config::is_local_model_host(host) {
         ProviderKind::LocalLoopback
     } else {
         ProviderKind::CloudRemote
