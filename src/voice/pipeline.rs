@@ -5,8 +5,8 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context, Result};
@@ -253,6 +253,8 @@ pub fn detect_voice_capabilities() -> VoiceCapabilities {
     let audio_playback_backend = first_on_path(&["pw-play", "paplay", "aplay"]);
     let local_stt_backend = first_on_path(&["whisper-cli", "whisper", "vosk-transcriber"]);
     let local_tts_backend = first_on_path(&["piper", "espeak-ng", "espeak", "spd-say"]);
+    let wake_word_engine = audio_capture_backend
+        .map(|_| "rolling-stt-wake (pw-record/arecord + lfm3-audio-2b)");
     VoiceCapabilities {
         os: std::env::consts::OS,
         audio_capture_backend,
@@ -260,10 +262,113 @@ pub fn detect_voice_capabilities() -> VoiceCapabilities {
         local_stt_backend,
         local_tts_backend,
         gateway_audio_model: GATEWAY_AUDIO_MODEL,
-        wake_word_engine: None,
+        wake_word_engine,
         text_fallback: true,
-        notes: "Supports local binaries and gateway lfm3-audio-2b (/v1/audio/transcriptions, /v1/audio/speech); unavailable backends fall back to text.",
+        notes: "Supports local binaries, rolling wake-word loop, and gateway lfm3-audio-2b (/v1/audio/transcriptions, /v1/audio/speech); unavailable backends fall back to text.",
     }
+}
+
+/// Record a bounded ephemeral mono 16kHz WAV clip from the local microphone using `pw-record` or `arecord`.
+/// Stops early when `stop_flag` becomes true and immediately deletes the temporary file from disk
+/// so no raw audio is retained by default.
+pub fn record_ephemeral_wav(max_duration: Duration, stop_flag: &AtomicBool) -> Result<AudioInput> {
+    let Some(recorder) = first_on_path(&["pw-record", "arecord"]) else {
+        bail!("No local microphone recorder (`pw-record` or `arecord`) found on PATH");
+    };
+
+    static NEXT_REC: AtomicU64 = AtomicU64::new(1);
+    let tmp_dir = data_home_directory()?.join("forgeos").join("tmp-audio");
+    ensure_private_directory(&tmp_dir, "temporary audio")?;
+    let tmp_path = tmp_dir.join(format!(
+        "rec-{}-{}.wav",
+        std::process::id(),
+        NEXT_REC.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let mut cmd = Command::new(recorder);
+    if recorder == "pw-record" {
+        cmd.args(["--format", "s16", "--rate", "16000", "--channels", "1"])
+            .arg(&tmp_path);
+    } else {
+        cmd.args(["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav"])
+            .arg(&tmp_path);
+    }
+    cmd.env_remove("API_KEY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Could not start microphone recorder '{recorder}'"))?;
+    let pid = child.id();
+    let deadline = Instant::now() + max_duration;
+
+    while Instant::now() < deadline && !stop_flag.load(Ordering::Relaxed) {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Send SIGINT so pw-record / arecord cleanly flushes the WAV header before exiting.
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-INT", &pid.to_string()])
+            .status();
+    }
+    let grace_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < grace_deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let bytes = fs::read(&tmp_path).unwrap_or_default();
+    let _ = fs::remove_file(&tmp_path);
+
+    if bytes.len() <= 44 {
+        bail!("Captured audio clip was empty (no audio samples recorded)");
+    }
+    if bytes.len() > MAX_STT_AUDIO_BYTES {
+        bail!("Captured audio clip exceeds {MAX_STT_AUDIO_BYTES}-byte limit");
+    }
+    Ok(AudioInput {
+        pcm_bytes: bytes,
+        sample_rate_hz: 16_000,
+    })
+}
+
+/// Case-insensitive, punctuation-tolerant wake-phrase detector.
+/// Returns `Some(remainder)` when `wake_phrase` is detected in `transcript` (where `remainder`
+/// is any inline command spoken immediately after the wake phrase, or empty if only the wake phrase was spoken).
+pub fn match_wake_phrase(transcript: &str, wake_phrase: &str) -> Option<String> {
+    let normalize_words = |s: &str| -> Vec<String> {
+        s.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let wake_words = normalize_words(wake_phrase);
+    if wake_words.is_empty() {
+        return None;
+    }
+    let transcript_words = normalize_words(transcript);
+    if transcript_words.len() < wake_words.len() {
+        return None;
+    }
+    for i in 0..=(transcript_words.len() - wake_words.len()) {
+        if transcript_words[i..i + wake_words.len()] == wake_words[..] {
+            let remainder = transcript_words[i + wake_words.len()..].join(" ");
+            return Some(remainder);
+        }
+    }
+    None
 }
 
 fn first_on_path(candidates: &[&'static str]) -> Option<&'static str> {
@@ -567,7 +672,22 @@ fn gateway_endpoint(base_url: &Url, path: &str) -> Url {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_stt_multipart_body, VoiceSessionMachine, VoiceSessionState};
+    use super::{
+        build_stt_multipart_body, match_wake_phrase, VoiceSessionMachine, VoiceSessionState,
+    };
+
+    #[test]
+    fn matches_wake_phrase_case_and_punctuation_insensitively() {
+        assert_eq!(
+            match_wake_phrase("Hey, Forge! Open Firefox.", "Hey Forge"),
+            Some("open firefox".to_owned())
+        );
+        assert_eq!(
+            match_wake_phrase("  hey forge  ", "Hey Forge"),
+            Some(String::new())
+        );
+        assert_eq!(match_wake_phrase("Hello world", "Hey Forge"), None);
+    }
 
     #[test]
     fn builds_valid_multipart_stt_request_body() {

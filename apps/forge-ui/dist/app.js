@@ -1,4 +1,4 @@
-const state = { snapshot: null, activeTab: 'home' };
+const state = { snapshot: null, activeTab: 'home', lastTranscript: null };
 
 async function api(kind, payload = {}) {
   const res = await fetch('/api/ipc', {
@@ -62,6 +62,21 @@ function render() {
 
   const overlay = snap.voice?.overlay;
   document.getElementById('overlay-badge').textContent = overlay ? `Voice: ${overlay.label}` : 'Voice: Unavailable';
+  const voiceBtn = document.getElementById('voice-toggle-btn');
+  if (overlay && voiceBtn) {
+    const isListening = overlay.state === 'listening';
+    voiceBtn.textContent = isListening ? 'Stop Mic' : overlay.state === 'transcribing' ? 'Transcribing...' : 'Voice';
+    voiceBtn.setAttribute('aria-pressed', String(isListening));
+    if (overlay.transcript && overlay.transcript !== state.lastTranscript) {
+      state.lastTranscript = overlay.transcript;
+      const input = document.getElementById('task-input');
+      if (input && !input.value.trim()) {
+        input.value = overlay.transcript;
+      }
+      document.getElementById('submit-feedback').textContent =
+        `Heard: "${overlay.transcript}" — edit or press Run Task.`;
+    }
+  }
   document.getElementById('cloud-status-pill').textContent = snap.cloud_learning?.enabled ? 'On' : 'Off';
 
   // Agent status panel driven strictly by latest active task
@@ -241,4 +256,4 @@ document.body.addEventListener('click', async (e) => {
 document.getElementById('refresh-btn').addEventListener('click', refresh);
 
 refresh();
-setInterval(refresh, 3000);
+setInterval(refresh, 1500);

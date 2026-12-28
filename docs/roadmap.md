@@ -32,8 +32,8 @@ The repository is a CLI-first Rust prototype (`forgeos-agent-cli`). Code that al
 | `history.rs`: opt-in navigation/skill-run history with retention | Implemented | 6 |
 | `workspace.read` / `workspace.write` (bounded, new files only) | Implemented | 7 |
 | `mcp/`: MCP server registration, discovery, policy-gated `mcp.call` (stdio / HTTP) | Implemented | 7 |
-| `voice/`: voice settings and flags only (no audio pipeline) | Settings only | 8 |
-| Background service, IPC, ambient overlay, Tauri control center, cloud learning | Not started | 5, 8, 9, 10 |
+| `voice/`: settings, provider traits, session state machine, ephemeral `pw-record`/`arecord` capture, `lfm3-audio-2b` STT/TTS adapters, and background `"Hey Forge"` wake loop | Implemented | 8 |
+| Background service (`service serve`), authenticated UDS IPC, loopback Control Center UI (`apps/forge-ui/`), local memory (`memory/`), eval suite, and opt-in learning / signed releases (`learning/`) | Implemented | 5, 6, 9, 10 |
 
 The current prototype's skills are **pre-authored workflows** run by narrow, hand-gated operations. The phases below generalize this into a skill-guided agent loop over generic tool primitives, keeping the same policy, consent, and verification guarantees.
 
@@ -189,6 +189,8 @@ The current prototype's skills are **pre-authored workflows** run by narrow, han
 - A user can wake ForgeOS, give a task, hear a response, and stop the session without opening the dashboard.
 - Voice can be disabled independently of desktop action permissions, and sensitive actions still require explicit approval.
 - Unavailable platform audio or overlay features are reported honestly.
+
+**Implemented slice:** `voice/pipeline.rs` and `service/server.rs` implement `WakeWordDetector`/`SpeechToText`/`TextToSpeech` traits, `VoiceSessionMachine` + `AmbientOverlayState`, ephemeral `pw-record`/`arecord` microphone capture (deleted immediately after transcription, zero raw audio retained), `lfm3-audio-2b` gateway STT (`/v1/audio/transcriptions`) and TTS (`/v1/audio/speech`) adapters with local TTS fallback, a background `"Hey Forge"` wake-word loop inside `forgeos service serve` (active only when `wake_enabled && stt_enabled && !muted`), UI push-to-talk with editable transcript population, and live Voice Settings toggles in the Control Center. Native floating OS-level desktop overlay windows and dedicated offline wake-word DSP engines remain future enhancements.
 
 ## Phase 9 — Control center (Tauri)
 
