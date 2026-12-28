@@ -313,9 +313,11 @@ pub fn record_ephemeral_wav(max_duration: Duration, stop_flag: &AtomicBool) -> R
 
     // Send SIGINT so pw-record / arecord cleanly flushes the WAV header before exiting.
     #[cfg(unix)]
-    {
+    if matches!(child.try_wait(), Ok(None)) {
         let _ = Command::new("kill")
             .args(["-INT", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
     let grace_deadline = Instant::now() + Duration::from_millis(500);
