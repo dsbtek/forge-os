@@ -1,18 +1,32 @@
 # syntax=docker/dockerfile:1
 
+FROM scratch AS cargo_cache
+
 FROM rust:1-bookworm AS builder
 
 WORKDIR /build
 
 # Cache dependency compilation separately from application source.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src && printf 'fn main() {}\n' > src/main.rs \
-    && cargo build --release --locked \
+RUN --mount=type=bind,from=cargo_cache,target=/tmp/cargo-cache \
+    mkdir -p src && printf 'fn main() {}\n' > src/main.rs \
+    && if [ -d /tmp/cargo-cache/registry ]; then \
+        mkdir -p /usr/local/cargo && cp -a /tmp/cargo-cache/registry /usr/local/cargo/registry; \
+        cargo build --release --locked --offline; \
+    else \
+        cargo build --release --locked; \
+    fi \
     && rm -rf src
 
 # Build the real binary.
 COPY src ./src
-RUN touch src/main.rs && cargo build --release --locked
+RUN --mount=type=bind,from=cargo_cache,target=/tmp/cargo-cache \
+    touch src/main.rs \
+    && if [ -d /usr/local/cargo/registry ]; then \
+        cargo build --release --locked --offline; \
+    else \
+        cargo build --release --locked; \
+    fi
 
 FROM debian:bookworm-slim AS runtime
 

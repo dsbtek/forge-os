@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      additional_contexts:
+        cargo_cache: ${CARGO_HOME:-${HOME}/.cargo}
     image: forge-os:local
     container_name: forge-os
     ports:
