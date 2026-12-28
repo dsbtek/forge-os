@@ -111,12 +111,19 @@ pub struct OpenAiCompatibleProvider {
     gateway: GatewayIdentity,
     kind: ProviderKind,
     egress_policy: EgressPolicy,
+    allowed_cloud_hosts: Vec<String>,
     provider_id: String,
 }
 
 impl OpenAiCompatibleProvider {
     pub fn new(settings: Settings, egress_policy: EgressPolicy) -> Result<Self> {
         let kind = classify_endpoint(&settings.base_url);
+        if kind == ProviderKind::CloudRemote && settings.base_url.scheme() != "https" {
+            bail!(
+                "Blocked cloud model endpoint: non-loopback model providers must use HTTPS (got '{}')",
+                settings.base_url.scheme()
+            );
+        }
         let client = Client::builder()
             .timeout(Duration::from_secs(90))
             .redirect(reqwest::redirect::Policy::none())
@@ -134,8 +141,36 @@ impl OpenAiCompatibleProvider {
             gateway: settings.gateway,
             kind,
             egress_policy,
+            allowed_cloud_hosts: Vec::new(),
             provider_id,
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn with_allowed_cloud_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.allowed_cloud_hosts = hosts
+            .into_iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        self
+    }
+
+    fn check_cloud_host_allowlist(&self) -> Result<()> {
+        if self.kind != ProviderKind::CloudRemote || self.allowed_cloud_hosts.is_empty() {
+            return Ok(());
+        }
+        let host = self
+            .base_url
+            .host_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !self.allowed_cloud_hosts.iter().any(|allowed| allowed == &host) {
+            bail!(
+                "Blocked cloud model request: host '{host}' is not in the configured cloud provider allow-list"
+            );
+        }
+        Ok(())
     }
 
     fn apply_gateway_headers(
@@ -194,9 +229,17 @@ impl ModelProvider for OpenAiCompatibleProvider {
     ) -> BoxFuture<'a, Result<ProviderTurn>> {
         Box::pin(async move {
             self.egress_policy.check(self.kind, egress_classes)?;
+            self.check_cloud_host_allowlist()?;
+            let redacted_messages;
+            let outgoing_messages = if self.kind == ProviderKind::CloudRemote {
+                redacted_messages = redact_messages_for_cloud_egress(messages);
+                redacted_messages.as_slice()
+            } else {
+                messages
+            };
             let request = ToolChatRequest {
                 model: &self.model,
-                messages,
+                messages: outgoing_messages,
                 tools: tools.to_vec(),
                 tool_choice: if tools.is_empty() { None } else { Some("auto") },
                 temperature: 0.1,
@@ -298,6 +341,72 @@ pub fn classify_endpoint(url: &Url) -> ProviderKind {
     }
 }
 
+/// Strip secrets, bearer/API tokens, credential assignments, and URL query strings
+/// from text before it can leave the local loopback boundary (Decision D6).
+pub fn redact_for_cloud_egress(input: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut redact_next_token = false;
+
+    for raw in input.split_whitespace() {
+        if redact_next_token {
+            tokens.push("[REDACTED_TOKEN]".to_owned());
+            redact_next_token = false;
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if lower == "bearer" {
+            tokens.push(raw.to_owned());
+            redact_next_token = true;
+            continue;
+        }
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            if let Some((base, _query)) = raw.split_once('?') {
+                tokens.push(format!("{base}?[REDACTED_QUERY]"));
+            } else {
+                tokens.push(raw.to_owned());
+            }
+            continue;
+        }
+        let trimmed = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+        if trimmed.starts_with("sk-")
+            || trimmed.starts_with("ak_")
+            || trimmed.starts_with("ghp_")
+            || trimmed.starts_with("gho_")
+            || trimmed.starts_with("xoxb-")
+            || trimmed.starts_with("AIza")
+        {
+            tokens.push("[REDACTED_SECRET]".to_owned());
+            continue;
+        }
+        if let Some((key, _val)) = raw.split_once('=') {
+            let key_lower = key.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').to_ascii_lowercase();
+            if matches!(
+                key_lower.as_str(),
+                "password" | "passwd" | "secret" | "api_key" | "apikey" | "token" | "access_token"
+            ) {
+                tokens.push(format!("{key}=[REDACTED]"));
+                continue;
+            }
+        }
+        tokens.push(raw.to_owned());
+    }
+
+    tokens.join(" ")
+}
+
+fn redact_messages_for_cloud_egress(messages: &[AgentChatMessage]) -> Vec<AgentChatMessage> {
+    messages
+        .iter()
+        .map(|msg| {
+            let mut copy = msg.clone();
+            if let Some(content) = &copy.content {
+                copy.content = Some(redact_for_cloud_egress(content));
+            }
+            copy
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use reqwest::{
@@ -305,8 +414,11 @@ mod tests {
         Url,
     };
 
+    use crate::config::{GatewayIdentity, Settings};
+
     use super::{
-        classify_endpoint, extract_gateway_meta, EgressClass, EgressPolicy, ProviderKind,
+        classify_endpoint, extract_gateway_meta, redact_for_cloud_egress, EgressClass,
+        EgressPolicy, OpenAiCompatibleProvider, ProviderKind,
     };
 
     #[test]
@@ -366,5 +478,41 @@ mod tests {
         assert_eq!(meta.routed_model.as_deref(), Some("coder"));
         assert_eq!(meta.route_reason.as_deref(), Some("code_keyword"));
         assert_eq!(meta.router_prep_ms, Some(14));
+    }
+
+    #[test]
+    fn rejects_plaintext_http_for_cloud_endpoints_and_checks_allowlist() {
+        let http_cloud = Settings {
+            base_url: Url::parse("http://api.example.com").unwrap(),
+            model: "gpt-4o-mini".to_owned(),
+            api_key: None,
+            gateway: GatewayIdentity::default(),
+        };
+        assert!(OpenAiCompatibleProvider::new(http_cloud, EgressPolicy::LocalOnly).is_err());
+
+        let https_cloud = Settings {
+            base_url: Url::parse("https://api.example.com").unwrap(),
+            model: "gpt-4o-mini".to_owned(),
+            api_key: None,
+            gateway: GatewayIdentity::default(),
+        };
+        let provider = OpenAiCompatibleProvider::new(https_cloud, EgressPolicy::LocalOnly)
+            .unwrap()
+            .with_allowed_cloud_hosts(vec!["allowed.example.com".to_owned()]);
+        assert!(provider.check_cloud_host_allowlist().is_err());
+    }
+
+    #[test]
+    fn redacts_secrets_tokens_and_query_strings_before_cloud_egress() {
+        let raw = "Use Bearer tok12345 and sk-live-secret999 with api_key=abc123 at https://example.com/auth?code=xyz&state=1";
+        let redacted = redact_for_cloud_egress(raw);
+        assert!(!redacted.contains("tok12345"));
+        assert!(!redacted.contains("sk-live-secret999"));
+        assert!(!redacted.contains("abc123"));
+        assert!(!redacted.contains("code=xyz"));
+        assert!(redacted.contains("Bearer [REDACTED_TOKEN]"));
+        assert!(redacted.contains("[REDACTED_SECRET]"));
+        assert!(redacted.contains("api_key=[REDACTED]"));
+        assert!(redacted.contains("https://example.com/auth?[REDACTED_QUERY]"));
     }
 }

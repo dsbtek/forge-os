@@ -227,21 +227,23 @@ The current prototype's skills are **pre-authored workflows** run by narrow, han
 
 ---
 
-## Open decisions
+## Architecture decisions
 
-To be settled through small prototypes (from TDD §18 plus the new goal):
+The 11 open questions from TDD §18 and the skill-driven goal have recommended decisions recorded in [architecture/decisions.md](./architecture/decisions.md):
 
-1. Which wake-word engine supports "Hey Forge", the target platforms, latency, and license?
-2. Which local STT/TTS engines perform adequately on target hardware?
-3. Which Linux desktop environments (GNOME/KDE, Wayland/X11) are first-class?
-4. Which desktop automation and screen-capture APIs are viable on each platform?
-5. Which local vision model is good enough for the screenshot fallback, and when may a cloud model be used?
-6. What is the cloud-model egress policy (redaction, per-provider allow-lists, per-task consent)?
-7. What are the final skill format v2 details (frontmatter fields, resource types, recipe invocation)?
-8. What is the initial risk classification for primitives and skills?
-9. What evidence is sufficient to verify each class of task?
-10. Which contribution record types are allowed, and who approves shared releases at each risk level?
-11. What resource limits apply to idle listening, local inference, and background execution?
+| # | Area | Adopted recommendation | Status |
+| --- | --- | --- | --- |
+| 1 | Wake-word engine | **openWakeWord** (Apache-2.0, custom `"Hey Forge"` ONNX) primary target; rolling local STT (`pw-record`/`arecord` + `lfm3-audio-2b`) interim fallback + push-to-talk | Adopted (fallback implemented; ONNX prototype next) |
+| 2 | Local STT / TTS | **`lfm3-audio-2b`** via local gateway primary; **`whisper.cpp`** (STT) and **`piper` / `espeak-ng`** (TTS) offline fallbacks | Adopted & wired |
+| 3 | Linux DEs | **Tier 1:** GNOME on Wayland (Ubuntu 24.04 reference) & GNOME/KDE on X11; **Tier 2:** KDE on Wayland (capability-probed); others fail closed | Adopted & probed |
+| 4 | Automation & capture APIs | Linux: AT-SPI2 + XDG Portal (`Screenshot`/`RemoteDesktop`) + X11 fallbacks; Windows: UIA + `Windows.Graphics.Capture`; macOS: `AXUIElement` + `ScreenCaptureKit` | Adopted (Linux implemented; Win/macOS Phase 7) |
+| 5 | Vision model & cloud VLM | **Qwen2.5-VL-3B-Instruct** (`llama.cpp`) local default; `ui.screenshot` `disabled` by default; cloud VLM only with explicit `allow_screenshots` + allow-list + per-task consent | Adopted & policy-gated |
+| 6 | Cloud-model egress | `local_only` default; remote endpoints require `https://`, optional host allow-list, typed egress classes, mandatory pre-egress secret/query redaction, and visible indicator | Adopted & enforced |
+| 7 | Skill format v2 | `SKILL.md` (`format_version: 2`, ≤ 64 KiB, 4 required sections), `recipes/` (v1 JSON via `recipe.run`), `references/`, `tests/`, no symlinks | Adopted & enforced |
+| 8 | Risk classification | 3-tier runtime-enforced `low` / `medium` / `high` + skill risk floor (`skill.risk_level >= max(capability risks)`) | Adopted & enforced |
+| 9 | Verification evidence | Independent read-only checks per task class (`url_*`, `document_text_contains`, `file_exists`, `active_window_ready`); no check ⇒ `partial`/`inconclusive`, never `verified` | Adopted & enforced |
+| 10 | Contribution & release governance | Minimized `ExperienceRecord` v1 only (off by default); release gates: `low` = eval + signed CI, `medium` = +1 maintainer review, `high` = +2 security approvals + user opt-in | Adopted & enforced |
+| 11 | Resource limits | Wake `< 5%` CPU / `< 150 MiB` RSS (or `≤ 4s` rolling chunk); serialized local LLM (`384` max tokens, compact at `1350`); `LoopBudget` (`12` steps / `120s` / `32k` tokens), max `4` concurrent tasks, max `100` retained tasks | Adopted & enforced |
 
 ## Product measures
 

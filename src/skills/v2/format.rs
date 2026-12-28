@@ -397,6 +397,19 @@ fn parse_frontmatter(fm: &str) -> Result<SkillV2Metadata> {
         other => bail!("Invalid risk_level '{other}' (expected low, medium, or high)"),
     };
 
+    let min_required_risk = capabilities
+        .iter()
+        .map(|cap| capability_min_risk(cap))
+        .max_by_key(|&r| risk_rank(r))
+        .unwrap_or(RiskLevel::Low);
+    if risk_rank(risk_level) < risk_rank(min_required_risk) {
+        bail!(
+            "SKILL.md declares risk_level '{}' which is below the minimum risk '{}' required by its capabilities",
+            risk_label(risk_level),
+            risk_label(min_required_risk)
+        );
+    }
+
     let dependencies = lists.remove("dependencies").unwrap_or_default();
     for dep in &dependencies {
         validate_identifier(dep, "dependencies")?;
@@ -446,6 +459,41 @@ fn parse_frontmatter(fm: &str) -> Result<SkillV2Metadata> {
             created,
         },
     })
+}
+
+fn risk_rank(level: RiskLevel) -> u8 {
+    match level {
+        RiskLevel::Low => 0,
+        RiskLevel::Medium => 1,
+        RiskLevel::High => 2,
+    }
+}
+
+fn risk_label(level: RiskLevel) -> &'static str {
+    match level {
+        RiskLevel::Low => "low",
+        RiskLevel::Medium => "medium",
+        RiskLevel::High => "high",
+    }
+}
+
+/// Minimum risk level required for each declared capability (Decision D8 & tool-primitive-catalog.md).
+pub fn capability_min_risk(capability: &str) -> RiskLevel {
+    match capability {
+        "shell.run" | "fs.move" | "settings.write" => RiskLevel::High,
+        "app.launch"
+        | "ui.click"
+        | "ui.type"
+        | "ui.key"
+        | "ui.select"
+        | "ui.screenshot"
+        | "browser.navigate"
+        | "browser.control"
+        | "fs.write"
+        | "workspace.write"
+        | "mcp.call" => RiskLevel::Medium,
+        _ => RiskLevel::Low,
+    }
 }
 
 fn split_key_value(line: &str) -> Result<(&str, &str)> {
@@ -614,5 +662,20 @@ Use for LibreOffice Writer documents.
 
         let missing_section = SAMPLE.replace("## Success criteria", "## Done");
         assert!(parse_skill_markdown(&missing_section).is_err());
+    }
+
+    #[test]
+    fn enforces_skill_risk_floor_against_declared_capabilities() {
+        let under_declared_medium = SAMPLE.replace("risk_level: medium", "risk_level: low");
+        assert!(parse_skill_markdown(&under_declared_medium).is_err());
+
+        let under_declared_high = SAMPLE.replace(
+            "capabilities: [app.launch, ui.snapshot]",
+            "capabilities: [shell.run]",
+        );
+        assert!(parse_skill_markdown(&under_declared_high).is_err());
+
+        let valid_high = under_declared_high.replace("risk_level: medium", "risk_level: high");
+        assert!(parse_skill_markdown(&valid_high).is_ok());
     }
 }

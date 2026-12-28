@@ -486,6 +486,115 @@ pub struct ObservedNode {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopSupportTier {
+    Tier1,
+    Tier2,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct DesktopCapabilities {
+    pub os: &'static str,
+    pub session_type: String,
+    pub desktop_environment: String,
+    pub tier: DesktopSupportTier,
+    pub semantic_accessibility: bool,
+    pub synthetic_input_available: bool,
+    pub window_screenshot_available: bool,
+    pub notes: &'static str,
+}
+
+/// Classify a Linux desktop session against Decision D3 (Tier 1 / Tier 2 / Unsupported).
+pub fn classify_linux_desktop_session(
+    session_type: &str,
+    desktop_env: &str,
+    has_xdotool: bool,
+    has_screenshot_tool: bool,
+) -> DesktopCapabilities {
+    let session_norm = session_type.trim().to_ascii_lowercase();
+    let de_norm = desktop_env.trim().to_ascii_lowercase();
+    let is_gnome = de_norm.contains("gnome") || de_norm.contains("ubuntu");
+    let is_kde = de_norm.contains("kde") || de_norm.contains("plasma");
+
+    let (tier, synthetic_input_available, notes) = match session_norm.as_str() {
+        "wayland" if is_gnome => (
+            DesktopSupportTier::Tier1,
+            false,
+            "Tier 1 (GNOME on Wayland): AT-SPI2 semantic automation supported; synthetic key/scroll fails closed on Wayland.",
+        ),
+        "x11" if is_gnome || is_kde => (
+            DesktopSupportTier::Tier1,
+            has_xdotool,
+            "Tier 1 (GNOME/KDE on X11): AT-SPI2 semantic automation supported; synthetic key/scroll requires xdotool.",
+        ),
+        "wayland" if is_kde => (
+            DesktopSupportTier::Tier2,
+            false,
+            "Tier 2 (KDE Plasma on Wayland): AT-SPI2 semantic automation supported; synthetic key/scroll unavailable until portal EIS.",
+        ),
+        _ => (
+            DesktopSupportTier::Unsupported,
+            false,
+            "Unsupported or headless desktop session: desktop UI primitives fail closed; CLI/workspace/MCP tools remain available.",
+        ),
+    };
+
+    let semantic_accessibility = tier != DesktopSupportTier::Unsupported;
+    DesktopCapabilities {
+        os: "linux",
+        session_type: if session_norm.is_empty() {
+            "unknown".to_owned()
+        } else {
+            session_norm
+        },
+        desktop_environment: if de_norm.is_empty() {
+            "unknown".to_owned()
+        } else {
+            de_norm
+        },
+        tier,
+        semantic_accessibility,
+        synthetic_input_available,
+        window_screenshot_available: semantic_accessibility && has_screenshot_tool,
+        notes,
+    }
+}
+
+/// Probe current host desktop environment and automation capabilities honestly (Decisions D3 & D4).
+pub fn detect_desktop_capabilities() -> DesktopCapabilities {
+    if std::env::consts::OS != "linux" {
+        return DesktopCapabilities {
+            os: std::env::consts::OS,
+            session_type: "native".to_owned(),
+            desktop_environment: std::env::consts::OS.to_owned(),
+            tier: DesktopSupportTier::Unsupported,
+            semantic_accessibility: false,
+            synthetic_input_available: false,
+            window_screenshot_available: false,
+            notes: "Desktop adapter for this OS is planned for Phase 7 (Windows UIA / macOS AX); desktop UI primitives fail closed.",
+        };
+    }
+
+    let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    let desktop_env = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let on_path = |candidates: &[&str]| -> bool {
+        let Some(path_var) = std::env::var_os("PATH") else {
+            return false;
+        };
+        candidates.iter().any(|bin| {
+            std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+        })
+    };
+    classify_linux_desktop_session(
+        &session_type,
+        &desktop_env,
+        on_path(&["xdotool"]),
+        on_path(&["gnome-screenshot", "spectacle", "grim"]),
+    )
+}
+
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct SemanticEvent {
     pub kind: String,
@@ -499,10 +608,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        navigation_origin_matches, normalize_navigation_url, validate_accessible_button_name,
-        validate_accessible_text_entry_name, validate_document_text_match, validate_element_ref,
-        validate_key_chord, validate_ui_text, validate_window_title, window_title_matches,
-        ElementRefTarget, LaunchTarget, SnapshotRegistry, MAX_UI_TEXT_BYTES,
+        classify_linux_desktop_session, navigation_origin_matches, normalize_navigation_url,
+        validate_accessible_button_name, validate_accessible_text_entry_name,
+        validate_document_text_match, validate_element_ref, validate_key_chord, validate_ui_text,
+        validate_window_title, window_title_matches, DesktopSupportTier, ElementRefTarget,
+        LaunchTarget, SnapshotRegistry, MAX_UI_TEXT_BYTES,
     };
 
     #[test]
@@ -644,5 +754,27 @@ mod tests {
         assert!(validate_key_chord("Ctrl+s").is_ok());
         assert!(validate_key_chord("Alt+F4").is_err());
         assert!(validate_key_chord("Super+l").is_err());
+    }
+
+    #[test]
+    fn classifies_linux_desktop_tiers_honestly() {
+        let gnome_wayland = classify_linux_desktop_session("wayland", "ubuntu:GNOME", true, true);
+        assert_eq!(gnome_wayland.tier, DesktopSupportTier::Tier1);
+        assert!(gnome_wayland.semantic_accessibility);
+        assert!(!gnome_wayland.synthetic_input_available);
+        assert!(gnome_wayland.window_screenshot_available);
+
+        let kde_x11 = classify_linux_desktop_session("x11", "KDE", true, false);
+        assert_eq!(kde_x11.tier, DesktopSupportTier::Tier1);
+        assert!(kde_x11.synthetic_input_available);
+        assert!(!kde_x11.window_screenshot_available);
+
+        let kde_wayland = classify_linux_desktop_session("wayland", "KDE", true, true);
+        assert_eq!(kde_wayland.tier, DesktopSupportTier::Tier2);
+        assert!(!kde_wayland.synthetic_input_available);
+
+        let headless = classify_linux_desktop_session("tty", "", false, false);
+        assert_eq!(headless.tier, DesktopSupportTier::Unsupported);
+        assert!(!headless.semantic_accessibility);
     }
 }

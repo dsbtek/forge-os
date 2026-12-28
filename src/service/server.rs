@@ -53,6 +53,15 @@ use super::protocol::{
 };
 
 const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+pub const MAX_CONCURRENT_TASKS: usize = 4;
+pub const MAX_RETAINED_TASKS: usize = 100;
+
+fn is_terminal_state(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Verified | TaskState::Partial | TaskState::Failed | TaskState::Cancelled
+    )
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PendingApproval {
@@ -117,7 +126,7 @@ impl ServiceState {
         }
     }
 
-    pub fn submit_task_internal(self: &Arc<Self>, payload: TaskSubmitPayload) -> String {
+    pub fn submit_task_internal(self: &Arc<Self>, payload: TaskSubmitPayload) -> Result<String> {
         let seq = self.next_task_id.fetch_add(1, Ordering::Relaxed);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -136,6 +145,25 @@ impl ServiceState {
         };
         {
             let mut tasks = self.tasks.lock().unwrap();
+            let active_count = tasks
+                .values()
+                .filter(|t| !is_terminal_state(t.record.state))
+                .count();
+            if active_count >= MAX_CONCURRENT_TASKS {
+                bail!(
+                    "Service concurrency limit reached ({MAX_CONCURRENT_TASKS} active tasks). Wait for a task to finish or cancel one before submitting another."
+                );
+            }
+            if tasks.len() >= MAX_RETAINED_TASKS {
+                let oldest_terminal = tasks
+                    .iter()
+                    .filter(|(_, t)| is_terminal_state(t.record.state))
+                    .min_by_key(|(_, t)| t.record.created_unix_seconds)
+                    .map(|(id, _)| id.clone());
+                if let Some(evict_id) = oldest_terminal {
+                    tasks.remove(&evict_id);
+                }
+            }
             tasks.insert(
                 task_id.clone(),
                 ManagedTask {
@@ -151,7 +179,7 @@ impl ServiceState {
         tokio::spawn(async move {
             run_service_task(state_ref, tid, payload, cancelled, approval_response).await;
         });
-        task_id
+        Ok(task_id)
     }
 
     pub fn handle_request(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
@@ -164,15 +192,7 @@ impl ServiceState {
                 let tasks = self.tasks.lock().unwrap();
                 let active_count = tasks
                     .values()
-                    .filter(|t| {
-                        !matches!(
-                            t.record.state,
-                            TaskState::Verified
-                                | TaskState::Partial
-                                | TaskState::Failed
-                                | TaskState::Cancelled
-                        )
-                    })
+                    .filter(|t| !is_terminal_state(t.record.state))
                     .count();
                 IpcResponse::ok(
                     req.request_id,
@@ -182,7 +202,9 @@ impl ServiceState {
                         "pid": std::process::id(),
                         "uptime_seconds": self.started.elapsed().as_secs(),
                         "active_tasks": active_count,
+                        "max_concurrent_tasks": MAX_CONCURRENT_TASKS,
                         "total_tasks": tasks.len(),
+                        "desktop_capabilities": desktop::detect_desktop_capabilities(),
                     }),
                 )
             }
@@ -199,7 +221,10 @@ impl ServiceState {
                 if let Err(err) = payload.validate() {
                     return IpcResponse::err(req.request_id, err.to_string());
                 }
-                let task_id = self.submit_task_internal(payload);
+                let task_id = match self.submit_task_internal(payload) {
+                    Ok(id) => id,
+                    Err(err) => return IpcResponse::err(req.request_id, err.to_string()),
+                };
 
                 IpcResponse::ok(
                     req.request_id,
@@ -1238,14 +1263,20 @@ async fn run_background_wake_loop(state: Arc<ServiceState>, shutdown: Arc<Atomic
                 let mut vm = state.voice_session.lock().unwrap();
                 let _ = vm.submit_transcript(command_text.clone());
             }
-            let task_id = state.submit_task_internal(TaskSubmitPayload {
+            match state.submit_task_internal(TaskSubmitPayload {
                 task: command_text,
                 max_steps: None,
                 max_seconds: None,
                 max_tokens: None,
                 cloud_opt_in: Some(false),
-            });
-            eprintln!("Wake phrase triggered background task {task_id}.");
+            }) {
+                Ok(task_id) => {
+                    eprintln!("Wake phrase triggered background task {task_id}.");
+                }
+                Err(err) => {
+                    eprintln!("Wake phrase task rejected by service resource limit: {err}");
+                }
+            }
             if cfg.tts_enabled {
                 state
                     .voice_session
@@ -1273,4 +1304,71 @@ async fn speak_reply_best_effort(settings: &Settings, text: &str) {
         }
     }
     let _ = LocalSystemTts.synthesize(text).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        atomic::AtomicBool,
+        Arc, Mutex,
+    };
+
+    use crate::{
+        agent::state::TaskState,
+        service::protocol::{IpcRequest, IpcRequestKind, TaskSubmitPayload, IPC_PROTOCOL_VERSION},
+    };
+
+    use super::{
+        ManagedTask, ServiceState, ServiceTaskRecord, MAX_CONCURRENT_TASKS,
+    };
+
+    #[test]
+    fn enforces_max_concurrent_tasks_limit() {
+        let state = Arc::new(ServiceState::new(
+            "secret-token".to_owned(),
+            "http://127.0.0.1:8080".to_owned(),
+            "llama-3.2-1b".to_owned(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        {
+            let mut tasks = state.tasks.lock().unwrap();
+            for i in 0..MAX_CONCURRENT_TASKS {
+                tasks.insert(
+                    format!("svc-active-{i}"),
+                    ManagedTask {
+                        record: ServiceTaskRecord {
+                            task_id: format!("svc-active-{i}"),
+                            state: TaskState::Executing,
+                            created_unix_seconds: 100 + i as u64,
+                            pending_approval: None,
+                            report: None,
+                        },
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        approval_response: Arc::new(Mutex::new(None)),
+                    },
+                );
+            }
+        }
+
+        let req = IpcRequest {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: "req-limit".to_owned(),
+            auth_token: "secret-token".to_owned(),
+            kind: IpcRequestKind::TaskSubmit,
+            payload: serde_json::to_value(TaskSubmitPayload {
+                task: "Open Firefox".to_owned(),
+                max_steps: None,
+                max_seconds: None,
+                max_tokens: None,
+                cloud_opt_in: None,
+            })
+            .unwrap(),
+        };
+        let resp = state.handle_request(req);
+        assert!(!resp.ok);
+        assert!(resp
+            .error
+            .unwrap_or_default()
+            .contains("concurrency limit reached"));
+    }
 }

@@ -285,7 +285,7 @@ mod tests {
 
     fn sample_skill_md(version: &str) -> String {
         format!(
-            "---\nformat_version: 2\nname: demo-signed\nversion: {version}\ndescription: Signed skill package for verification and rollback tests.\nplatforms: [linux]\ncapabilities: [app.launch, ui.observe]\nrisk_level: low\nprovenance:\n  author: forge-registry\n  source: registry\n  created: \"2026-12-24\"\n---\n\n## When to use\nTest.\n\n## Procedure\n1. Observe.\n\n## Tips and pitfalls\n- None.\n\n## Success criteria\n- Verified.\n"
+            "---\nformat_version: 2\nname: demo-signed\nversion: {version}\ndescription: Signed skill package for verification and rollback tests.\nplatforms: [linux]\ncapabilities: [app.launch, ui.observe]\nrisk_level: medium\nprovenance:\n  author: forge-registry\n  source: registry\n  created: \"2026-12-24\"\n---\n\n## When to use\nTest.\n\n## Procedure\n1. Observe.\n\n## Tips and pitfalls\n- None.\n\n## Success criteria\n- Verified.\n"
         )
     }
 

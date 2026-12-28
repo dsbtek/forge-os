@@ -5,7 +5,7 @@ version: 1.0.0
 description: Operate supported Linux desktop applications safely using allow-listed launch and bounded accessibility observation.
 platforms: [linux]
 capabilities: [app.launch, ui.observe]
-risk_level: low
+risk_level: medium
 provenance:
   author: bundled
   source: bundled
