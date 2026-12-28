@@ -43,8 +43,9 @@ pub async fn serve_ui_bridge(host: &str, port: u16, ui_dist_dir: PathBuf) -> Res
         }
     });
 
+    let display_host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
     eprintln!(
-        "ForgeOS Control Center UI available at http://{addr} (Ambient Overlay at http://{addr}/overlay; loopback only; Ctrl+C to stop)."
+        "ForgeOS Control Center UI available at http://{display_host}:{port} (Ambient Overlay at http://{display_host}:{port}/overlay; listening on {addr}; Ctrl+C to stop)."
     );
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -84,18 +85,15 @@ fn handle_http_connection(mut stream: TcpStream, dist_dir: &Path) -> Result<()> 
     let method = parts.next().unwrap_or_default();
     let path = parts.next().unwrap_or_default();
 
-    // Enforce loopback Host header to mitigate DNS rebinding.
+    // Enforce local Host header to mitigate DNS rebinding.
     let mut host_ok = false;
     for line in req_str.lines().skip(1) {
         if line.is_empty() {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("host") {
-                let h = v.trim().to_ascii_lowercase();
-                if h.starts_with("127.0.0.1") || h.starts_with("localhost") {
-                    host_ok = true;
-                }
+            if k.eq_ignore_ascii_case("host") && is_allowed_host(v) {
+                host_ok = true;
             }
         }
     }
@@ -161,6 +159,20 @@ fn handle_http_connection(mut stream: TcpStream, dist_dir: &Path) -> Result<()> 
     }
 }
 
+fn is_allowed_host(raw_host: &str) -> bool {
+    let h = raw_host.trim().to_ascii_lowercase();
+    let host_only = if let Some(rest) = h.strip_prefix("[::1]") {
+        if rest.is_empty() || rest.starts_with(':') {
+            "[::1]"
+        } else {
+            return false;
+        }
+    } else {
+        h.split(':').next().unwrap_or_default()
+    };
+    matches!(host_only, "127.0.0.1" | "localhost" | "[::1]" | "0.0.0.0")
+}
+
 fn resolve_static_asset(path: &str) -> Option<(&'static str, &'static str)> {
     match path {
         "/" | "/index.html" => Some(("index.html", "text/html; charset=utf-8")),
@@ -203,7 +215,18 @@ fn write_response(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_static_asset;
+    use super::{is_allowed_host, resolve_static_asset};
+
+    #[test]
+    fn allows_local_hosts_and_rejects_external_hosts() {
+        assert!(is_allowed_host("127.0.0.1:4789"));
+        assert!(is_allowed_host("localhost:4789"));
+        assert!(is_allowed_host("localhost"));
+        assert!(is_allowed_host("[::1]:4789"));
+        assert!(is_allowed_host("0.0.0.0:4789"));
+        assert!(!is_allowed_host("localhost.evil.com:4789"));
+        assert!(!is_allowed_host("example.com:4789"));
+    }
 
     #[test]
     fn resolves_control_center_and_ambient_overlay_assets_strictly() {
