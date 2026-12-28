@@ -4,8 +4,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    agent::surfaces::{validate_fetch_url, validate_shell_command},
-    desktop::{validate_element_ref, validate_key_chord, LaunchTarget, ScrollDirection},
+    agent::surfaces::{validate_fetch_url, validate_os_command},
+    desktop::{
+        input::{
+            validate_screen_coords, validate_system_key, MouseButton, MAX_HUMAN_TYPE_BYTES,
+        },
+        validate_element_ref, validate_key_chord, LaunchTarget, ScrollDirection,
+    },
     model::protocol::{RawToolCall, ToolDefinition},
     policy::tool_config::{ToolApprovalMode, ToolId},
 };
@@ -70,11 +75,47 @@ pub enum ValidatedToolCall {
         dry_run: bool,
     },
     ShellRun {
-        program: String,
-        args: Vec<String>,
+        command: String,
+        working_dir: Option<String>,
         timeout_secs: u64,
     },
+    WebSearch {
+        query: String,
+        max_results: usize,
+    },
     NetFetch { url: String },
+    InputTypeHuman {
+        text: String,
+        wpm: u16,
+    },
+    InputKey {
+        key: String,
+    },
+    InputMouseMove {
+        x: i32,
+        y: i32,
+        duration_ms: u64,
+    },
+    InputMouseClick {
+        button: MouseButton,
+        double_click: bool,
+        x: Option<i32>,
+        y: Option<i32>,
+    },
+    InputMouseScroll {
+        direction: ScrollDirection,
+        amount: u8,
+    },
+    SkillCreateDraft {
+        name: String,
+        description: String,
+        capabilities: Vec<String>,
+        when_to_use: String,
+        procedure: Vec<String>,
+        tips_and_pitfalls: Vec<String>,
+        success_criteria: Vec<String>,
+        source_urls: Vec<String>,
+    },
     McpCall {
         server: String,
         tool: String,
@@ -112,7 +153,14 @@ impl ValidatedToolCall {
             Self::WorkspaceWrite { .. } => "workspace.write",
             Self::FsMove { .. } => "fs.move",
             Self::ShellRun { .. } => "shell.run",
+            Self::WebSearch { .. } => "web.search",
             Self::NetFetch { .. } => "net.fetch",
+            Self::InputTypeHuman { .. } => "input.type_human",
+            Self::InputKey { .. } => "input.key",
+            Self::InputMouseMove { .. } => "input.mouse_move",
+            Self::InputMouseClick { .. } => "input.mouse_click",
+            Self::InputMouseScroll { .. } => "input.mouse_scroll",
+            Self::SkillCreateDraft { .. } => "skill.create_draft",
             Self::McpCall { .. } => "mcp.call",
             Self::SkillReadReference { .. } => "skill.read_reference",
             Self::RecipeRun { .. } => "recipe.run",
@@ -136,9 +184,16 @@ impl ValidatedToolCall {
             Self::WorkspaceWrite { .. } => Some(ToolId::WorkspaceWrite),
             Self::FsMove { .. } => Some(ToolId::FsMove),
             Self::ShellRun { .. } => Some(ToolId::ShellRun),
+            Self::WebSearch { .. } => Some(ToolId::WebSearch),
             Self::NetFetch { .. } => Some(ToolId::NetFetch),
+            Self::InputTypeHuman { .. }
+            | Self::InputKey { .. }
+            | Self::InputMouseMove { .. }
+            | Self::InputMouseClick { .. }
+            | Self::InputMouseScroll { .. } => Some(ToolId::SystemInput),
             Self::McpCall { .. } => Some(ToolId::McpCall),
-            Self::SkillReadReference { .. }
+            Self::SkillCreateDraft { .. }
+            | Self::SkillReadReference { .. }
             | Self::RecipeRun { .. }
             | Self::TaskAskUser { .. }
             | Self::TaskComplete { .. } => None,
@@ -153,7 +208,10 @@ impl ValidatedToolCall {
             | Self::UiScroll { .. }
             | Self::UiFocus { .. }
             | Self::WorkspaceRead { .. }
+            | Self::WebSearch { .. }
             | Self::NetFetch { .. }
+            | Self::InputMouseMove { .. }
+            | Self::InputMouseScroll { .. }
             | Self::SkillReadReference { .. }
             | Self::TaskAskUser { .. }
             | Self::TaskComplete { .. } => RiskLevel::Low,
@@ -165,6 +223,10 @@ impl ValidatedToolCall {
             | Self::UiScreenshot { .. }
             | Self::BrowserNavigate { .. }
             | Self::WorkspaceWrite { .. }
+            | Self::InputTypeHuman { .. }
+            | Self::InputKey { .. }
+            | Self::InputMouseClick { .. }
+            | Self::SkillCreateDraft { .. }
             | Self::McpCall { .. }
             | Self::RecipeRun { .. } => RiskLevel::Medium,
             Self::FsMove { .. } | Self::ShellRun { .. } => RiskLevel::High,
@@ -219,8 +281,20 @@ impl ValidatedToolCall {
                 destination,
                 dry_run,
             } => format!("fs.move({source} -> {destination}, dry_run={dry_run})"),
-            Self::ShellRun { program, args, .. } => {
-                format!("shell.run({program}, argc={})", args.len())
+            Self::ShellRun {
+                command,
+                working_dir,
+                ..
+            } => {
+                let preview: String = command.chars().take(120).collect();
+                match working_dir {
+                    Some(dir) => format!("shell.run(`{preview}` in `{dir}`)"),
+                    None => format!("shell.run(`{preview}`)"),
+                }
+            }
+            Self::WebSearch { query, .. } => {
+                let preview: String = query.chars().take(80).collect();
+                format!("web.search(\"{preview}\")")
             }
             Self::NetFetch { url } => {
                 let host = Url::parse(url)
@@ -229,6 +303,24 @@ impl ValidatedToolCall {
                     .unwrap_or_else(|| "unknown".to_owned());
                 format!("net.fetch(host={host})")
             }
+            Self::InputTypeHuman { text, wpm } => {
+                format!("input.type_human(bytes={}, wpm={wpm})", text.len())
+            }
+            Self::InputKey { key } => format!("input.key({key})"),
+            Self::InputMouseMove { x, y, .. } => format!("input.mouse_move({x}, {y})"),
+            Self::InputMouseClick {
+                button,
+                double_click,
+                x,
+                y,
+            } => format!(
+                "input.mouse_click({}, double={double_click}, pos={x:?},{y:?})",
+                button.as_str()
+            ),
+            Self::InputMouseScroll { direction, amount } => {
+                format!("input.mouse_scroll({direction:?}, {amount})")
+            }
+            Self::SkillCreateDraft { name, .. } => format!("skill.create_draft({name})"),
             Self::McpCall { server, tool, .. } => format!("mcp.call({server}/{tool})"),
             Self::SkillReadReference { skill, reference } => {
                 format!("skill.read_reference({skill}/{reference})")
@@ -321,15 +413,105 @@ struct FsMoveArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShellRunArgs {
-    program: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    program: Option<String>,
     #[serde(default)]
     args: Vec<String>,
+    #[serde(default)]
+    working_dir: Option<String>,
     #[serde(default = "default_shell_timeout")]
     timeout_secs: u64,
 }
 
 fn default_shell_timeout() -> u64 {
-    15
+    20
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebSearchArgs {
+    query: String,
+    #[serde(default = "default_search_results")]
+    max_results: usize,
+}
+
+fn default_search_results() -> usize {
+    5
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputTypeHumanArgs {
+    text: String,
+    #[serde(default = "default_wpm")]
+    wpm: u16,
+}
+
+fn default_wpm() -> u16 {
+    75
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputKeyArgs {
+    key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputMouseMoveArgs {
+    x: i32,
+    y: i32,
+    #[serde(default = "default_mouse_duration")]
+    duration_ms: u64,
+}
+
+fn default_mouse_duration() -> u64 {
+    280
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputMouseClickArgs {
+    #[serde(default = "default_mouse_button")]
+    button: String,
+    #[serde(default)]
+    double_click: bool,
+    #[serde(default)]
+    x: Option<i32>,
+    #[serde(default)]
+    y: Option<i32>,
+}
+
+fn default_mouse_button() -> String {
+    "left".to_owned()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputMouseScrollArgs {
+    direction: ScrollDirection,
+    amount: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillCreateDraftArgs {
+    name: String,
+    description: String,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    when_to_use: String,
+    #[serde(default)]
+    procedure: Vec<String>,
+    #[serde(default)]
+    tips_and_pitfalls: Vec<String>,
+    #[serde(default)]
+    success_criteria: Vec<String>,
+    #[serde(default)]
+    source_urls: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -592,14 +774,30 @@ pub fn catalog_tool_definitions_for_policy(
     if is_enabled(ToolId::ShellRun) {
         defs.push(ToolDefinition::function(
             "shell.run",
-            "Run allow-listed command (ls, pwd, git status/diff/log, cargo check/test).",
+            "Run an OS shell command (always requires fresh user approval).",
             json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["program"],
+                "required": ["command"],
                 "properties": {
-                    "program": { "type": "string" },
-                    "args": { "type": "array", "items": { "type": "string" } }
+                    "command": { "type": "string" },
+                    "working_dir": { "type": "string" },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 60 }
+                }
+            }),
+        ));
+    }
+    if is_enabled(ToolId::WebSearch) {
+        defs.push(ToolDefinition::function(
+            "web.search",
+            "Search the public web for instructions or documentation.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string" },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 8 }
                 }
             }),
         ));
@@ -607,7 +805,7 @@ pub fn catalog_tool_definitions_for_policy(
     if is_enabled(ToolId::NetFetch) {
         defs.push(ToolDefinition::function(
             "net.fetch",
-            "Read-only HTTPS GET fetch.",
+            "Read-only HTTPS GET fetch returning clean readable text.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -616,6 +814,91 @@ pub fn catalog_tool_definitions_for_policy(
             }),
         ));
     }
+    if is_enabled(ToolId::SystemInput) {
+        defs.push(ToolDefinition::function(
+            "input.type_human",
+            "Type text via the system keyboard with human-like cadence.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["text"],
+                "properties": {
+                    "text": { "type": "string" },
+                    "wpm": { "type": "integer", "minimum": 30, "maximum": 140 }
+                }
+            }),
+        ));
+        defs.push(ToolDefinition::function(
+            "input.key",
+            "Press a system key or shortcut chord (e.g. Return, Tab, Ctrl+c, Alt+Tab).",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["key"],
+                "properties": { "key": { "type": "string" } }
+            }),
+        ));
+        defs.push(ToolDefinition::function(
+            "input.mouse_move",
+            "Move the mouse pointer smoothly along a human-like path to (x, y).",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["x", "y"],
+                "properties": {
+                    "x": { "type": "integer", "minimum": 0, "maximum": 16384 },
+                    "y": { "type": "integer", "minimum": 0, "maximum": 16384 },
+                    "duration_ms": { "type": "integer", "minimum": 80, "maximum": 1500 }
+                }
+            }),
+        ));
+        defs.push(ToolDefinition::function(
+            "input.mouse_click",
+            "Click the mouse (optionally moving smoothly to x, y first).",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "double_click": { "type": "boolean" },
+                    "x": { "type": "integer", "minimum": 0, "maximum": 16384 },
+                    "y": { "type": "integer", "minimum": 0, "maximum": 16384 }
+                }
+            }),
+        ));
+        defs.push(ToolDefinition::function(
+            "input.mouse_scroll",
+            "Scroll the mouse wheel smoothly.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["direction", "amount"],
+                "properties": {
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                    "amount": { "type": "integer", "minimum": 1, "maximum": 10 }
+                }
+            }),
+        ));
+    }
+    defs.push(ToolDefinition::function(
+        "skill.create_draft",
+        "Draft a reusable v2 SKILL.md package after researching a missing skill.",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "description", "when_to_use", "procedure"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "capabilities": { "type": "array", "items": { "type": "string" } },
+                "when_to_use": { "type": "string" },
+                "procedure": { "type": "array", "items": { "type": "string" } },
+                "tips_and_pitfalls": { "type": "array", "items": { "type": "string" } },
+                "success_criteria": { "type": "array", "items": { "type": "string" } },
+                "source_urls": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    ));
     if is_enabled(ToolId::McpCall) {
         defs.push(ToolDefinition::function(
             "mcp.call",
@@ -816,11 +1099,33 @@ pub fn validate_tool_call(raw: &RawToolCall) -> Result<ValidatedToolCall> {
         }
         "shell.run" => {
             let args: ShellRunArgs = parse_args(name, &raw.function.arguments)?;
-            validate_shell_command(&args.program, &args.args)?;
+            let command = match (args.command, args.program) {
+                (Some(cmd), _) => cmd,
+                (None, Some(prog)) => {
+                    if args.args.is_empty() {
+                        prog
+                    } else {
+                        format!("{prog} {}", args.args.join(" "))
+                    }
+                }
+                (None, None) => bail!("shell.run requires 'command'"),
+            };
+            validate_os_command(&command, args.working_dir.as_deref())?;
             Ok(ValidatedToolCall::ShellRun {
-                program: args.program,
-                args: args.args,
-                timeout_secs: args.timeout_secs.clamp(1, 30),
+                command,
+                working_dir: args.working_dir,
+                timeout_secs: args.timeout_secs.clamp(1, 60),
+            })
+        }
+        "web.search" => {
+            let args: WebSearchArgs = parse_args(name, &raw.function.arguments)?;
+            let q = args.query.trim();
+            if q.is_empty() || q.len() > 256 {
+                bail!("web.search query must be between 1 and 256 bytes");
+            }
+            Ok(ValidatedToolCall::WebSearch {
+                query: q.to_owned(),
+                max_results: args.max_results.clamp(1, 8),
             })
         }
         "net.fetch" => {
@@ -828,6 +1133,80 @@ pub fn validate_tool_call(raw: &RawToolCall) -> Result<ValidatedToolCall> {
             let parsed = validate_fetch_url(&args.url)?;
             Ok(ValidatedToolCall::NetFetch {
                 url: parsed.to_string(),
+            })
+        }
+        "input.type_human" => {
+            let args: InputTypeHumanArgs = parse_args(name, &raw.function.arguments)?;
+            if args.text.is_empty()
+                || args.text.len() > MAX_HUMAN_TYPE_BYTES
+                || args.text.contains('\0')
+            {
+                bail!("input.type_human text must be 1 to {MAX_HUMAN_TYPE_BYTES} bytes with no NUL characters");
+            }
+            Ok(ValidatedToolCall::InputTypeHuman {
+                text: args.text,
+                wpm: args.wpm.clamp(30, 140),
+            })
+        }
+        "input.key" => {
+            let args: InputKeyArgs = parse_args(name, &raw.function.arguments)?;
+            validate_system_key(&args.key)?;
+            Ok(ValidatedToolCall::InputKey { key: args.key })
+        }
+        "input.mouse_move" => {
+            let args: InputMouseMoveArgs = parse_args(name, &raw.function.arguments)?;
+            validate_screen_coords(args.x, args.y)?;
+            Ok(ValidatedToolCall::InputMouseMove {
+                x: args.x,
+                y: args.y,
+                duration_ms: args.duration_ms.clamp(80, 1500),
+            })
+        }
+        "input.mouse_click" => {
+            let args: InputMouseClickArgs = parse_args(name, &raw.function.arguments)?;
+            let button = MouseButton::parse(&args.button)?;
+            if let (Some(x), Some(y)) = (args.x, args.y) {
+                validate_screen_coords(x, y)?;
+            } else if args.x.is_some() || args.y.is_some() {
+                bail!("input.mouse_click requires both x and y when specifying coordinates");
+            }
+            Ok(ValidatedToolCall::InputMouseClick {
+                button,
+                double_click: args.double_click,
+                x: args.x,
+                y: args.y,
+            })
+        }
+        "input.mouse_scroll" => {
+            let args: InputMouseScrollArgs = parse_args(name, &raw.function.arguments)?;
+            if !(1..=10).contains(&args.amount) {
+                bail!("input.mouse_scroll amount must be between 1 and 10");
+            }
+            Ok(ValidatedToolCall::InputMouseScroll {
+                direction: args.direction,
+                amount: args.amount,
+            })
+        }
+        "skill.create_draft" => {
+            let args: SkillCreateDraftArgs = parse_args(name, &raw.function.arguments)?;
+            if args.name.trim().is_empty() || args.name.len() > 64 {
+                bail!("skill.create_draft name must be 1 to 64 bytes");
+            }
+            if args.description.trim().is_empty() || args.description.len() > 512 {
+                bail!("skill.create_draft description must be 1 to 512 bytes");
+            }
+            if args.when_to_use.trim().is_empty() || args.when_to_use.len() > 1024 {
+                bail!("skill.create_draft when_to_use must be 1 to 1024 bytes");
+            }
+            Ok(ValidatedToolCall::SkillCreateDraft {
+                name: args.name,
+                description: args.description,
+                capabilities: args.capabilities,
+                when_to_use: args.when_to_use,
+                procedure: args.procedure,
+                tips_and_pitfalls: args.tips_and_pitfalls,
+                success_criteria: args.success_criteria,
+                source_urls: args.source_urls,
             })
         }
         "mcp.call" => {

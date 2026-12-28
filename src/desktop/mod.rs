@@ -1,3 +1,5 @@
+pub mod input;
+
 use std::{collections::HashMap, path::PathBuf};
 
 use anyhow::{bail, Context, Result};

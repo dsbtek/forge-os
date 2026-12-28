@@ -21,7 +21,7 @@ use crate::{
             run_agent_loop, ToolExecutionOutput, ToolExecutor, ToolPolicyGate, UserClarifier,
         },
         state::{AgentReport, LoopBudget, TaskState},
-        surfaces::{fetch_readonly_url, move_workspace_file, run_sandboxed_shell},
+        surfaces::{fetch_readonly_url, move_workspace_file, run_os_command, web_search},
         validator::{RiskLevel, ValidatedToolCall},
         verifier::RuntimeTaskVerifier,
     },
@@ -643,6 +643,7 @@ async fn run_service_task(
         desktop: PlatformDesktopAdapter,
         selected_skills: selected_packages,
         snapshots: SnapshotRegistry::default(),
+        cancelled: Arc::clone(&cancelled),
     };
 
     match run_agent_loop(
@@ -781,6 +782,7 @@ struct ServiceToolExecutor {
     desktop: PlatformDesktopAdapter,
     selected_skills: Vec<SkillV2Package>,
     snapshots: SnapshotRegistry,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl ToolExecutor for ServiceToolExecutor {
@@ -947,13 +949,22 @@ impl ToolExecutor for ServiceToolExecutor {
                     })
                 }
                 ValidatedToolCall::ShellRun {
-                    program,
-                    args,
+                    command,
+                    working_dir,
                     timeout_secs,
                 } => {
-                    let out = run_sandboxed_shell(program, args, *timeout_secs).await?;
+                    let out =
+                        run_os_command(command, working_dir.as_deref(), *timeout_secs).await?;
                     Ok(ToolExecutionOutput {
                         summary: out,
+                        verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::WebSearch { query, max_results } => {
+                    let body = web_search(query, *max_results).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: body,
                         verified: true,
                         egress_class: None,
                     })
@@ -963,6 +974,99 @@ impl ToolExecutor for ServiceToolExecutor {
                     Ok(ToolExecutionOutput {
                         summary: body,
                         verified: true,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::InputTypeHuman { text, wpm } => {
+                    let msg = desktop::input::type_human(text, *wpm, &self.cancelled).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: msg,
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::InputKey { key } => {
+                    let msg = desktop::input::press_system_key(key).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: msg,
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::InputMouseMove { x, y, duration_ms } => {
+                    let msg =
+                        desktop::input::move_mouse_human(*x, *y, *duration_ms, &self.cancelled)
+                            .await?;
+                    Ok(ToolExecutionOutput {
+                        summary: msg,
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::InputMouseClick {
+                    button,
+                    double_click,
+                    x,
+                    y,
+                } => {
+                    let target = match (x, y) {
+                        (Some(px), Some(py)) => Some((*px, *py)),
+                        _ => None,
+                    };
+                    let msg = desktop::input::click_mouse_human(
+                        *button,
+                        *double_click,
+                        target,
+                        &self.cancelled,
+                    )
+                    .await?;
+                    Ok(ToolExecutionOutput {
+                        summary: msg,
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::InputMouseScroll { direction, amount } => {
+                    let msg = desktop::input::scroll_mouse_human(*direction, *amount).await?;
+                    Ok(ToolExecutionOutput {
+                        summary: msg,
+                        verified: false,
+                        egress_class: None,
+                    })
+                }
+                ValidatedToolCall::SkillCreateDraft {
+                    name,
+                    description,
+                    capabilities,
+                    when_to_use,
+                    procedure,
+                    tips_and_pitfalls,
+                    success_criteria,
+                    source_urls,
+                } => {
+                    let spec = crate::skills::v2::authoring::ResearchSkillSpec {
+                        name: name.clone(),
+                        description: description.clone(),
+                        capabilities: capabilities.clone(),
+                        when_to_use: when_to_use.clone(),
+                        procedure: procedure.clone(),
+                        tips_and_pitfalls: tips_and_pitfalls.clone(),
+                        success_criteria: success_criteria.clone(),
+                        source_urls: source_urls.clone(),
+                    };
+                    let md = crate::skills::v2::authoring::draft_skill_from_research(
+                        &spec,
+                        "2026-12-28",
+                    )?;
+                    let path = crate::skills::v2::authoring::save_skill_draft(name, &md)?;
+                    Ok(ToolExecutionOutput {
+                        summary: format!(
+                            "Created reusable v2 skill draft '{}' at {}. Promote it with `forgeos skills promote-draft {}` to activate for future tasks.",
+                            name,
+                            path.display(),
+                            name
+                        ),
+                        verified: path.is_file(),
                         egress_class: None,
                     })
                 }

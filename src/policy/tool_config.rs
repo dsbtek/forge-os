@@ -62,10 +62,13 @@ pub enum ToolId {
     #[value(name = "mcp.call")]
     #[serde(rename = "mcp.call")]
     McpCall,
+    #[value(name = "system.input")]
+    #[serde(rename = "system.input")]
+    SystemInput,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 15] = [
+    pub const ALL: [ToolId; 16] = [
         Self::AppLaunch,
         Self::UiObserve,
         Self::UiActivate,
@@ -81,6 +84,7 @@ impl ToolId {
         Self::ShellRun,
         Self::NetFetch,
         Self::McpCall,
+        Self::SystemInput,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -100,25 +104,28 @@ impl ToolId {
             Self::ShellRun => "shell.run",
             Self::NetFetch => "net.fetch",
             Self::McpCall => "mcp.call",
+            Self::SystemInput => "system.input",
         }
     }
 
     pub fn default_mode(self) -> ToolApprovalMode {
         match self {
-            Self::AppLaunch | Self::UiObserve | Self::BrowserNavigate | Self::McpCall => {
-                ToolApprovalMode::Ask
-            }
+            Self::AppLaunch
+            | Self::UiObserve
+            | Self::BrowserNavigate
+            | Self::McpCall
+            | Self::ShellRun
+            | Self::SystemInput
+            | Self::WebSearch
+            | Self::NetFetch => ToolApprovalMode::Ask,
             Self::UiActivate
             | Self::UiTypeText
             | Self::UiScreenshot
             | Self::DocumentCreate
             | Self::DocumentEdit
-            | Self::WebSearch
             | Self::WorkspaceRead
             | Self::WorkspaceWrite
-            | Self::FsMove
-            | Self::ShellRun
-            | Self::NetFetch => ToolApprovalMode::Disabled,
+            | Self::FsMove => ToolApprovalMode::Disabled,
         }
     }
 }
@@ -381,7 +388,7 @@ mod tests {
             ToolApprovalMode::Ask
         );
         assert_eq!(
-            mode_for_at(&path, ToolId::WebSearch).unwrap(),
+            mode_for_at(&path, ToolId::FsMove).unwrap(),
             ToolApprovalMode::Disabled
         );
         assert_eq!(
@@ -416,14 +423,14 @@ mod tests {
     #[test]
     fn authorize_tool_respects_disabled_ask_and_auto() {
         let path = test_policy_path();
-        assert!(authorize_tool_at(&path, ToolId::WebSearch, "search", || Ok(true)).is_err());
+        assert!(authorize_tool_at(&path, ToolId::FsMove, "move", || Ok(true)).is_err());
 
-        set_mode_at(&path, ToolId::WebSearch, ToolApprovalMode::Ask).unwrap();
-        assert!(!authorize_tool_at(&path, ToolId::WebSearch, "search", || Ok(false)).unwrap());
-        assert!(authorize_tool_at(&path, ToolId::WebSearch, "search", || Ok(true)).unwrap());
+        set_mode_at(&path, ToolId::FsMove, ToolApprovalMode::Ask).unwrap();
+        assert!(!authorize_tool_at(&path, ToolId::FsMove, "move", || Ok(false)).unwrap());
+        assert!(authorize_tool_at(&path, ToolId::FsMove, "move", || Ok(true)).unwrap());
 
-        set_mode_at(&path, ToolId::WebSearch, ToolApprovalMode::Auto).unwrap();
-        let authorized = authorize_tool_at(&path, ToolId::WebSearch, "search", || {
+        set_mode_at(&path, ToolId::FsMove, ToolApprovalMode::Auto).unwrap();
+        let authorized = authorize_tool_at(&path, ToolId::FsMove, "move", || {
             panic!("prompt_fn must not be called in auto mode")
         })
         .unwrap();

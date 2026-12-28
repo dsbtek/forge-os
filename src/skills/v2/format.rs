@@ -41,6 +41,12 @@ const ALLOWED_CAPABILITIES: &[&str] = &[
     "net.fetch",
     "web.search",
     "mcp.call",
+    "system.input",
+    "input.type_human",
+    "input.key",
+    "input.mouse_move",
+    "input.mouse_click",
+    "input.mouse_scroll",
     "settings.read",
     "settings.write",
 ];
@@ -157,6 +163,12 @@ pub fn capability_to_tool_id(cap: &str) -> Option<ToolId> {
         "net.fetch" => Some(ToolId::NetFetch),
         "web.search" => Some(ToolId::WebSearch),
         "mcp.call" => Some(ToolId::McpCall),
+        "system.input"
+        | "input.type_human"
+        | "input.key"
+        | "input.mouse_move"
+        | "input.mouse_click"
+        | "input.mouse_scroll" => Some(ToolId::SystemInput),
         _ => None,
     }
 }
@@ -491,7 +503,11 @@ pub fn capability_min_risk(capability: &str) -> RiskLevel {
         | "browser.control"
         | "fs.write"
         | "workspace.write"
-        | "mcp.call" => RiskLevel::Medium,
+        | "mcp.call"
+        | "system.input"
+        | "input.type_human"
+        | "input.key"
+        | "input.mouse_click" => RiskLevel::Medium,
         _ => RiskLevel::Low,
     }
 }

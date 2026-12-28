@@ -16,7 +16,111 @@ use crate::{
     storage::{create_private_file, data_home_directory, ensure_private_directory},
 };
 
-use super::format::{load_skill_package, parse_skill_markdown, SkillV2Package};
+use super::format::{capability_min_risk, load_skill_package, parse_skill_markdown, SkillV2Package};
+
+#[derive(Clone, Debug)]
+pub struct ResearchSkillSpec {
+    pub name: String,
+    pub description: String,
+    pub capabilities: Vec<String>,
+    pub when_to_use: String,
+    pub procedure: Vec<String>,
+    pub tips_and_pitfalls: Vec<String>,
+    pub success_criteria: Vec<String>,
+    pub source_urls: Vec<String>,
+}
+
+/// Generate a validated v2 `SKILL.md` draft from web research or agent-discovered procedure.
+/// Automatically raises `risk_level` to satisfy the capability risk floor (`Decision D8`).
+pub fn draft_skill_from_research(spec: &ResearchSkillSpec, created_date: &str) -> Result<String> {
+    let caps: Vec<String> = if spec.capabilities.is_empty() {
+        vec!["shell.run".to_owned()]
+    } else {
+        spec.capabilities.clone()
+    };
+    let mut highest_risk = RiskLevel::Low;
+    for cap in &caps {
+        let r = capability_min_risk(cap);
+        highest_risk = match (highest_risk, r) {
+            (RiskLevel::High, _) | (_, RiskLevel::High) => RiskLevel::High,
+            (RiskLevel::Medium, _) | (_, RiskLevel::Medium) => RiskLevel::Medium,
+            _ => RiskLevel::Low,
+        };
+    }
+    let risk_str = match highest_risk {
+        RiskLevel::Low => "low",
+        RiskLevel::Medium => "medium",
+        RiskLevel::High => "high",
+    };
+
+    let proc_lines: Vec<String> = if spec.procedure.is_empty() {
+        vec!["1. Follow the researched steps carefully and ask for approval before acting.".to_owned()]
+    } else {
+        spec.procedure
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}. {}", i + 1, s.trim()))
+            .collect()
+    };
+
+    let mut tip_lines: Vec<String> = spec
+        .tips_and_pitfalls
+        .iter()
+        .map(|t| format!("- {}", t.trim()))
+        .collect();
+    for url in &spec.source_urls {
+        let cleaned = url.trim();
+        if !cleaned.is_empty() {
+            tip_lines.push(format!("- Researched reference: {cleaned}"));
+        }
+    }
+    if tip_lines.is_empty() {
+        tip_lines.push("- Review all commands and confirm before executing high-risk actions.".to_owned());
+    }
+
+    let criteria_lines: Vec<String> = if spec.success_criteria.is_empty() {
+        vec!["- Independent verification confirms the requested task outcome.".to_owned()]
+    } else {
+        spec.success_criteria
+            .iter()
+            .map(|c| format!("- {}", c.trim()))
+            .collect()
+    };
+
+    let markdown = [
+        "---".to_owned(),
+        "format_version: 2".to_owned(),
+        format!("name: {}", spec.name.trim()),
+        "version: 0.1.0".to_owned(),
+        format!("description: {}", spec.description.trim().replace('\n', " ")),
+        "platforms: [linux]".to_owned(),
+        format!("capabilities: [{}]", caps.join(", ")),
+        format!("risk_level: {risk_str}"),
+        "provenance:".to_owned(),
+        "  author: web-research-draft".to_owned(),
+        "  source: draft".to_owned(),
+        format!("  created: \"{created_date}\""),
+        "---".to_owned(),
+        String::new(),
+        "## When to use".to_owned(),
+        spec.when_to_use.trim().to_owned(),
+        String::new(),
+        "## Procedure".to_owned(),
+        proc_lines.join("\n"),
+        String::new(),
+        "## Tips and pitfalls".to_owned(),
+        tip_lines.join("\n"),
+        String::new(),
+        "## Success criteria".to_owned(),
+        criteria_lines.join("\n"),
+        String::new(),
+    ]
+    .join("\n");
+
+    let _ = parse_skill_markdown(&markdown)
+        .context("Generated research skill draft failed Skill v2 validation")?;
+    Ok(markdown)
+}
 
 pub fn default_drafts_dir() -> Result<PathBuf> {
     Ok(data_home_directory()?.join("forgeos").join("skill-drafts-v2"))
@@ -128,6 +232,10 @@ pub fn draft_skill_from_report(
     // Validate the generated SKILL.md against the strict v2 parser before returning.
     parse_skill_markdown(&markdown).context("Generated skill draft failed v2 validation")?;
     Ok(markdown)
+}
+
+pub fn save_skill_draft(skill_name: &str, markdown: &str) -> Result<PathBuf> {
+    save_skill_draft_at(&default_drafts_dir()?, skill_name, markdown)
 }
 
 pub fn save_skill_draft_at(drafts_root: &Path, skill_name: &str, markdown: &str) -> Result<PathBuf> {
@@ -281,6 +389,29 @@ mod tests {
         let promoted = promote_skill_draft_at(&drafts, &active, "open-firefox-draft").unwrap();
         assert_eq!(promoted.metadata.name, "open-firefox-draft");
         assert_eq!(promoted.metadata.capabilities, vec!["app.launch"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn drafts_research_skill_enforces_risk_floor_and_promotes_for_reuse() {
+        let spec = super::ResearchSkillSpec {
+            name: "check-disk-usage".to_owned(),
+            description: "Inspect disk usage on Linux using df and du.".to_owned(),
+            capabilities: vec!["shell.run".to_owned()],
+            when_to_use: "When the user asks how much disk space is used or free.".to_owned(),
+            procedure: vec!["Run `df -h` with user approval.".to_owned()],
+            tips_and_pitfalls: vec!["Do not delete files without explicit approval.".to_owned()],
+            success_criteria: vec!["Command exits with code 0 and reports filesystem usage.".to_owned()],
+            source_urls: vec!["https://man7.org/linux/man-pages/man1/df.1.html".to_owned()],
+        };
+        let md = super::draft_skill_from_research(&spec, "2026-12-28").unwrap();
+        assert!(md.contains("risk_level: high"));
+
+        let (root, drafts, active) = temp_dirs();
+        save_skill_draft_at(&drafts, "check-disk-usage", &md).unwrap();
+        let promoted = promote_skill_draft_at(&drafts, &active, "check-disk-usage").unwrap();
+        assert_eq!(promoted.metadata.name, "check-disk-usage");
+        assert_eq!(promoted.metadata.risk_level, RiskLevel::High);
         let _ = fs::remove_dir_all(root);
     }
 }
