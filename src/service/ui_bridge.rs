@@ -27,10 +27,10 @@ struct BridgeRequest {
     payload: Value,
 }
 
-/// Serve the Control Center static UI + loopback-only `/api/ipc` bridge to the Phase 5 UDS service.
-/// Binds strictly to `127.0.0.1` and never exposes an unauthenticated LAN listener.
-pub async fn serve_ui_bridge(port: u16, ui_dist_dir: PathBuf) -> Result<()> {
-    let addr = format!("127.0.0.1:{port}");
+/// Serve the Control Center static UI + `/api/ipc` bridge to the Phase 5 UDS service.
+/// Binds to `127.0.0.1` by default and enforces loopback Host headers to mitigate DNS rebinding.
+pub async fn serve_ui_bridge(host: &str, port: u16, ui_dist_dir: PathBuf) -> Result<()> {
+    let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)
         .with_context(|| format!("Could not bind Control Center UI bridge on {addr}"))?;
     listener.set_nonblocking(true)?;

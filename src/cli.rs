@@ -825,8 +825,8 @@ pub async fn run() -> Result<()> {
                 anyhow::bail!("Evaluation suite reported failures or safety regressions");
             }
         }
-        Command::Ui { port } => {
-            serve_ui_bridge(port, std::path::PathBuf::from("apps/forge-ui/dist")).await?;
+        Command::Ui { host, port } => {
+            serve_ui_bridge(&host, port, std::path::PathBuf::from("apps/forge-ui/dist")).await?;
         }
         Command::Service { action } => match action {
             ServiceCommand::Serve => {

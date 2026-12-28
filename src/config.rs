@@ -153,8 +153,11 @@ pub enum Command {
     },
     /// Serve the Phase 9 Control Center UI (loopback-only bridge to the background service)
     Ui {
-        /// Loopback port on 127.0.0.1
-        #[arg(long, default_value_t = 4789)]
+        /// Bind host address (defaults to 127.0.0.1; set 0.0.0.0 inside a container)
+        #[arg(long, env = "FORGEOS_UI_HOST", default_value = "127.0.0.1")]
+        host: String,
+        /// Port to listen on
+        #[arg(long, env = "FORGEOS_UI_PORT", default_value_t = 4789)]
         port: u16,
     },
     /// Manage or talk to the Phase 5 background service over authenticated local IPC
