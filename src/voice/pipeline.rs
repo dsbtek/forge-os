@@ -362,7 +362,7 @@ pub fn record_ephemeral_wav_with_level(
         match record_with_single_backend(recorder, max_duration, stop_flag, audio_level_out) {
             Ok(audio) => return Ok(audio),
             Err(err) => {
-                warn!(
+                debug!(
                     recorder = *recorder,
                     error = %err,
                     "Microphone recorder backend failed; trying next fallback if available"

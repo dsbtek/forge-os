@@ -1438,6 +1438,7 @@ async fn run_push_to_talk_capture(state: Arc<ServiceState>) {
 /// Only captures audio when `wake_enabled && stt_enabled && !muted` and no push-to-talk session is active.
 /// Wake detection never bypasses tool approval policies.
 async fn run_background_wake_loop(state: Arc<ServiceState>, shutdown: Arc<AtomicBool>) {
+    let mut consecutive_capture_failures: u32 = 0;
     while !shutdown.load(Ordering::Relaxed) {
         let cfg = match voice::status() {
             Ok(c) => c,
@@ -1472,10 +1473,34 @@ async fn run_background_wake_loop(state: Arc<ServiceState>, shutdown: Arc<Atomic
         .await;
 
         let audio = match clip {
-            Ok(Ok(a)) => a,
-            _ => {
+            Ok(Ok(a)) => {
+                consecutive_capture_failures = 0;
+                a
+            }
+            Ok(Err(err)) => {
                 state.voice_busy.store(false, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                consecutive_capture_failures = consecutive_capture_failures.saturating_add(1);
+                let backoff_secs = (1u64 << consecutive_capture_failures.min(5)).min(30);
+                if consecutive_capture_failures == 1 {
+                    warn!(
+                        error = %err,
+                        backoff_secs,
+                        "Wake-word audio capture failed; backing off retries"
+                    );
+                } else {
+                    debug!(
+                        consecutive_failures = consecutive_capture_failures,
+                        backoff_secs,
+                        error = %err,
+                        "Wake-word audio capture still unavailable"
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                continue;
+            }
+            Err(_) => {
+                state.voice_busy.store(false, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
