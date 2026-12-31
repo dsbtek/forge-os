@@ -34,6 +34,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         pipewire-bin \
+        pulseaudio-utils \
         alsa-utils \
         libasound2-plugins \
         espeak-ng \

@@ -346,10 +346,45 @@ pub fn record_ephemeral_wav_with_level(
     stop_flag: &AtomicBool,
     audio_level_out: Option<&AtomicU32>,
 ) -> Result<AudioInput> {
-    let Some(recorder) = first_on_path(&["pw-record", "arecord"]) else {
-        bail!("No local microphone recorder (`pw-record` or `arecord`) found on PATH");
-    };
+    let recorders: Vec<&'static str> = ["pw-record", "parecord", "arecord"]
+        .into_iter()
+        .filter(|bin| first_on_path(&[*bin]).is_some())
+        .collect();
+    if recorders.is_empty() {
+        bail!("No local microphone recorder (`pw-record`, `parecord`, or `arecord`) found on PATH");
+    }
 
+    let mut errors: Vec<String> = Vec::new();
+    for recorder in &recorders {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        match record_with_single_backend(recorder, max_duration, stop_flag, audio_level_out) {
+            Ok(audio) => return Ok(audio),
+            Err(err) => {
+                warn!(
+                    recorder = *recorder,
+                    error = %err,
+                    "Microphone recorder backend failed; trying next fallback if available"
+                );
+                errors.push(format!("{recorder}: {err}"));
+            }
+        }
+    }
+
+    bail!(
+        "Captured audio clip was empty (all recorders failed: {})",
+        errors.join("; ")
+    )
+}
+
+fn record_with_single_backend(
+    recorder: &str,
+    max_duration: Duration,
+    stop_flag: &AtomicBool,
+    audio_level_out: Option<&AtomicU32>,
+) -> Result<AudioInput> {
+    let started = Instant::now();
     static NEXT_REC: AtomicU64 = AtomicU64::new(1);
     let tmp_dir = data_home_directory()?.join("forgeos").join("tmp-audio");
     ensure_private_directory(&tmp_dir, "temporary audio")?;
@@ -363,23 +398,34 @@ pub fn record_ephemeral_wav_with_level(
     if recorder == "pw-record" {
         cmd.args(["--format", "s16", "--rate", "16000", "--channels", "1"])
             .arg(&tmp_path);
+    } else if recorder == "parecord" {
+        cmd.args([
+            "--format=s16le",
+            "--rate=16000",
+            "--channels=1",
+            "--file-format=wav",
+        ])
+        .arg(&tmp_path);
     } else {
         cmd.args(["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav"])
             .arg(&tmp_path);
     }
-    cmd.env_remove("API_KEY").env_remove("GEMINI_API_KEY")
+    cmd.env_remove("API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Could not start microphone recorder '{recorder}'"))?;
     let pid = child.id();
     let deadline = Instant::now() + max_duration;
+    let mut exited_early: Option<std::process::ExitStatus> = None;
 
     while Instant::now() < deadline && !stop_flag.load(Ordering::Relaxed) {
-        if let Ok(Some(_)) = child.try_wait() {
+        if let Ok(Some(status)) = child.try_wait() {
+            exited_early = Some(status);
             break;
         }
         if let Some(level_atom) = audio_level_out {
@@ -392,11 +438,11 @@ pub fn record_ephemeral_wav_with_level(
         level_atom.store(0.0f32.to_bits(), Ordering::Relaxed);
     }
 
-    // Send SIGINT so pw-record / arecord cleanly flushes the WAV header before exiting.
+    // Send SIGINT so pw-record / parecord / arecord cleanly flushes the WAV header before exiting.
     // Use `/bin/sh -c "kill -INT ..."` so it relies on the POSIX shell builtin rather than
     // an external `kill` binary (which may be absent in minimal container images).
     #[cfg(unix)]
-    if matches!(child.try_wait(), Ok(None)) {
+    if exited_early.is_none() && matches!(child.try_wait(), Ok(None)) {
         let _ = Command::new("/bin/sh")
             .args(["-c", &format!("kill -INT {pid}")])
             .stdout(std::process::Stdio::null())
@@ -404,24 +450,57 @@ pub fn record_ephemeral_wav_with_level(
             .status();
     }
     let grace_deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < grace_deadline {
-        if let Ok(Some(_)) = child.try_wait() {
+    let mut final_status = exited_early;
+    while final_status.is_none() && Instant::now() < grace_deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            final_status = Some(status);
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    if final_status.is_none() {
+        let _ = child.kill();
+        final_status = child.wait().ok();
+    }
+
+    let mut stderr_buf = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_buf);
+    }
+    let stderr_snippet = truncate_for_debug(&stderr_buf, 240);
 
     let bytes = fs::read(&tmp_path).unwrap_or_default();
     let _ = fs::remove_file(&tmp_path);
 
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     if bytes.len() <= 44 {
-        bail!("Captured audio clip was empty (no audio samples recorded)");
+        let status_desc = final_status
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "unknown".to_owned());
+        debug!(
+            recorder,
+            exit_status = %status_desc,
+            elapsed_ms,
+            bytes = bytes.len(),
+            stderr = %stderr_snippet,
+            "Microphone recorder produced no audio samples"
+        );
+        if stderr_snippet.is_empty() {
+            bail!("exited after {elapsed_ms}ms with status {status_desc} and 0 audio samples");
+        }
+        bail!(
+            "exited after {elapsed_ms}ms with status {status_desc}: {stderr_snippet}"
+        );
     }
     if bytes.len() > MAX_STT_AUDIO_BYTES {
         bail!("Captured audio clip exceeds {MAX_STT_AUDIO_BYTES}-byte limit");
     }
+    debug!(
+        recorder,
+        elapsed_ms,
+        bytes = bytes.len(),
+        "Microphone audio capture completed"
+    );
     Ok(AudioInput {
         pcm_bytes: bytes,
         sample_rate_hz: 16_000,

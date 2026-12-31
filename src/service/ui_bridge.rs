@@ -92,10 +92,20 @@ fn handle_http_connection(mut stream: TcpStream, dist_dir: &Path) -> Result<()> 
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     let mut buf = vec![0u8; MAX_IPC_MESSAGE_BYTES];
-    let n = stream.read(&mut buf)?;
-    if n == 0 {
-        return Ok(());
-    }
+    let n = match stream.read(&mut buf) {
+        Ok(0) => return Ok(()),
+        Ok(n) => n,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            debug!("UI bridge idle connection timed out before sending request");
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let req_str = String::from_utf8_lossy(&buf[..n]);
     let mut lines = req_str.lines();
     let request_line = lines.next().unwrap_or_default();
