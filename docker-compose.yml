@@ -26,6 +26,11 @@ services:
       - ${XDG_RUNTIME_DIR:-/run/user/1000}/pulse:/run/user/1000/pulse
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+    dns_opt:
+      - single-request
     restart: unless-stopped
 
 volumes:
