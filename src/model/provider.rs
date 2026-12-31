@@ -641,6 +641,7 @@ pub fn redact_for_cloud_egress(input: &str) -> String {
             || trimmed.starts_with("gho_")
             || trimmed.starts_with("xoxb-")
             || trimmed.starts_with("AIza")
+            || trimmed.starts_with("AQ.")
         {
             tokens.push("[REDACTED_SECRET]".to_owned());
             continue;
@@ -661,7 +662,7 @@ pub fn redact_for_cloud_egress(input: &str) -> String {
     tokens.join(" ")
 }
 
-fn redact_messages_for_cloud_egress(messages: &[AgentChatMessage]) -> Vec<AgentChatMessage> {
+pub(crate) fn redact_messages_for_cloud_egress(messages: &[AgentChatMessage]) -> Vec<AgentChatMessage> {
     messages
         .iter()
         .map(|msg| {

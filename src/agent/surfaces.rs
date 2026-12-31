@@ -70,7 +70,7 @@ pub async fn run_os_command(
     let clamped_timeout = timeout_secs.clamp(1, MAX_SHELL_TIMEOUT_SECS);
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", command.trim()])
-        .env_remove("API_KEY")
+        .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
         .stdin(std::process::Stdio::null());
     if let Some(dir) = working_dir {
         cmd.current_dir(dir);
@@ -152,7 +152,7 @@ pub async fn run_sandboxed_shell(
     let clamped_timeout = timeout_secs.clamp(1, MAX_SHELL_TIMEOUT_SECS);
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .env_remove("API_KEY")
+        .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
         .stdin(std::process::Stdio::null());
 
     let output = timeout(Duration::from_secs(clamped_timeout), cmd.output())

@@ -175,8 +175,11 @@ mod tests {
         let cfg = ServiceConfig {
             socket_path: sock.clone(),
             token_path: tok.clone(),
+            provider: crate::config::ModelProviderSelection::Local,
             llama_url: "http://127.0.0.1:1".to_owned(),
             model: "test-model".to_owned(),
+            gemini_base_url: "https://generativelanguage.googleapis.com".to_owned(),
+            gemini_model: "gemini-4-hydrogen".to_owned(),
         };
         let server_flag = Arc::clone(&shutdown);
         let server_handle = tokio::spawn(async move { serve_uds(cfg, server_flag).await });

@@ -243,12 +243,12 @@ fn send_single_char(backend: InputBackendKind, ch: char) -> Result<()> {
             if ch == '\n' {
                 Command::new("ydotool")
                     .args(["key", "28:1", "28:0"])
-                    .env_remove("API_KEY")
+                    .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                     .status()
             } else {
                 Command::new("ydotool")
                     .args(["type", "--key-delay", "0", "--", ch_str])
-                    .env_remove("API_KEY")
+                    .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                     .status()
             }
         }
@@ -256,12 +256,12 @@ fn send_single_char(backend: InputBackendKind, ch: char) -> Result<()> {
             if ch == '\n' {
                 Command::new("wtype")
                     .args(["-k", "Return"])
-                    .env_remove("API_KEY")
+                    .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                     .status()
             } else {
                 Command::new("wtype")
                     .args(["--", ch_str])
-                    .env_remove("API_KEY")
+                    .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                     .status()
             }
         }
@@ -269,12 +269,12 @@ fn send_single_char(backend: InputBackendKind, ch: char) -> Result<()> {
             if ch == '\n' {
                 Command::new("xdotool")
                     .args(["key", "Return"])
-                    .env_remove("API_KEY")
+                    .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                     .status()
             } else {
                 Command::new("xdotool")
                     .args(["type", "--delay", "0", "--", ch_str])
-                    .env_remove("API_KEY")
+                    .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                     .status()
             }
         }
@@ -302,7 +302,7 @@ pub async fn press_system_key(key: &str) -> Result<String> {
                 .replace("Super", "Super_L");
             Command::new("xdotool")
                 .args(["key", "--clearmodifiers", &xdo])
-                .env_remove("API_KEY")
+                .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                 .status()
         }
         InputBackendKind::Wtype => {
@@ -314,14 +314,14 @@ pub async fn press_system_key(key: &str) -> Result<String> {
             } else {
                 cmd.args(["-k", key]);
             }
-            cmd.env_remove("API_KEY").status()
+            cmd.env_remove("API_KEY").env_remove("GEMINI_API_KEY").status()
         }
         InputBackendKind::Ydotool => {
             let seq = ydotool_key_sequence(key)?;
             Command::new("ydotool")
                 .arg("key")
                 .args(&seq)
-                .env_remove("API_KEY")
+                .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                 .status()
         }
         InputBackendKind::Unavailable => bail!("No keyboard backend available"),
@@ -391,11 +391,11 @@ pub async fn move_mouse_human(
         let status = match caps.mouse_backend {
             InputBackendKind::Ydotool => Command::new("ydotool")
                 .args(["mousemove", "--absolute", "-x", &px.to_string(), "-y", &py.to_string()])
-                .env_remove("API_KEY")
+                .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                 .status(),
             InputBackendKind::Xdotool => Command::new("xdotool")
                 .args(["mousemove", &px.to_string(), &py.to_string()])
-                .env_remove("API_KEY")
+                .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                 .status(),
             _ => bail!("No mouse backend available"),
         }
@@ -414,7 +414,7 @@ fn current_mouse_position(backend: InputBackendKind) -> Option<(i32, i32)> {
     }
     let out = Command::new("xdotool")
         .args(["getmouselocation", "--shell"])
-        .env_remove("API_KEY")
+        .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -458,7 +458,7 @@ pub async fn click_mouse_human(
                 };
                 Command::new("ydotool")
                     .args(["click", code])
-                    .env_remove("API_KEY")
+                    .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                     .status()
             }
             InputBackendKind::Xdotool => {
@@ -469,7 +469,7 @@ pub async fn click_mouse_human(
                 };
                 Command::new("xdotool")
                     .args(["click", btn])
-                    .env_remove("API_KEY")
+                    .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                     .status()
             }
             _ => bail!("No mouse backend available"),
@@ -515,7 +515,7 @@ pub async fn scroll_mouse_human(direction: ScrollDirection, amount: u8) -> Resul
                     "-y",
                     &y_val.to_string(),
                 ])
-                .env_remove("API_KEY")
+                .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                 .status()
         }
         InputBackendKind::Xdotool => {
@@ -527,7 +527,7 @@ pub async fn scroll_mouse_human(direction: ScrollDirection, amount: u8) -> Resul
             };
             Command::new("xdotool")
                 .args(["click", "--repeat", &amount.to_string(), btn])
-                .env_remove("API_KEY")
+                .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                 .status()
         }
         _ => bail!("No mouse backend available"),

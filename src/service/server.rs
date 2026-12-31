@@ -27,11 +27,9 @@ use crate::{
         validator::{RiskLevel, ValidatedToolCall},
         verifier::RuntimeTaskVerifier,
     },
-    config::Settings,
+    config::{ModelProviderSelection, ResolvedModelConfig, Settings},
     desktop::{self, DesktopAdapter, PlatformDesktopAdapter, SnapshotRegistry},
-    model::{
-        provider::BoxFuture, EgressClass, EgressPolicy, ModelClient, OpenAiCompatibleProvider,
-    },
+    model::{build_model_provider, provider::BoxFuture, EgressClass, ModelClient},
     policy::tool_config::{self, ToolApprovalMode, ToolId},
     skills::v2::{
         check_skill_capabilities, discover_skill_packages, load_skill_body, read_skill_reference,
@@ -91,15 +89,21 @@ struct ManagedTask {
 pub struct ServiceConfig {
     pub socket_path: PathBuf,
     pub token_path: PathBuf,
+    pub provider: ModelProviderSelection,
     pub llama_url: String,
     pub model: String,
+    pub gemini_base_url: String,
+    pub gemini_model: String,
 }
 
 pub struct ServiceState {
     started: Instant,
     auth_token: String,
+    provider: ModelProviderSelection,
     llama_url: String,
     model: String,
+    gemini_base_url: String,
+    gemini_model: String,
     next_task_id: AtomicU64,
     tasks: Mutex<BTreeMap<String, ManagedTask>>,
     voice_session: Mutex<VoiceSessionMachine>,
@@ -113,15 +117,21 @@ pub struct ServiceState {
 impl ServiceState {
     pub fn new(
         auth_token: String,
+        provider: ModelProviderSelection,
         llama_url: String,
         model: String,
+        gemini_base_url: String,
+        gemini_model: String,
         shutdown: Arc<AtomicBool>,
     ) -> Self {
         Self {
             started: Instant::now(),
             auth_token,
+            provider,
             llama_url,
             model,
+            gemini_base_url,
+            gemini_model,
             next_task_id: AtomicU64::new(1),
             tasks: Mutex::new(BTreeMap::new()),
             voice_session: Mutex::new(VoiceSessionMachine::default()),
@@ -131,6 +141,22 @@ impl ServiceState {
             voice_busy: Arc::new(AtomicBool::new(false)),
             shutdown,
         }
+    }
+
+    fn resolve_model_config(&self) -> Result<ResolvedModelConfig> {
+        ResolvedModelConfig::resolve(
+            self.provider,
+            &self.llama_url,
+            &self.model,
+            &self.gemini_base_url,
+            &self.gemini_model,
+        )
+    }
+
+    fn active_model_label(&self) -> String {
+        self.resolve_model_config()
+            .map(|cfg| cfg.display_label())
+            .unwrap_or_else(|_| self.model.clone())
     }
 
     fn current_audio_level(&self) -> f32 {
@@ -552,7 +578,7 @@ impl ServiceState {
                             "uptime_seconds": self.started.elapsed().as_secs(),
                             "active_tasks": active_tasks,
                             "total_tasks": task_list.len(),
-                            "model": self.model,
+                            "model": self.active_model_label(),
                         },
                         "tasks": task_list,
                         "skills": skills,
@@ -603,8 +629,8 @@ async fn run_service_task(
         max_steps = payload.max_steps.unwrap_or(12),
         "Starting background service task"
     );
-    let settings = match Settings::from_values(&state.llama_url, &state.model) {
-        Ok(s) => s,
+    let resolved = match state.resolve_model_config() {
+        Ok(cfg) => cfg,
         Err(err) => {
             error!(
                 error = %err,
@@ -615,16 +641,7 @@ async fn run_service_task(
             return;
         }
     };
-    let egress_policy = if payload.cloud_opt_in.unwrap_or(false) {
-        EgressPolicy::CloudOptIn {
-            allow_task_text: true,
-            allow_redacted_snapshots: true,
-            allow_screenshots: false,
-        }
-    } else {
-        EgressPolicy::LocalOnly
-    };
-    let provider = match OpenAiCompatibleProvider::new(settings, egress_policy) {
+    let provider = match build_model_provider(&resolved, payload.cloud_opt_in.unwrap_or(false)) {
         Ok(p) => p,
         Err(err) => {
             error!(
@@ -639,9 +656,10 @@ async fn run_service_task(
 
     let policy = tool_config::status().unwrap_or_default();
     let packages = discover_skill_packages().unwrap_or_default();
-    let model_for_retrieval = Settings::from_values(&state.llama_url, &state.model)
-        .ok()
-        .and_then(|s| ModelClient::new(s).ok());
+    let model_for_retrieval = match &resolved {
+        ResolvedModelConfig::Local(settings) => ModelClient::new(settings.clone()).ok(),
+        ResolvedModelConfig::Gemini(_) => None,
+    };
     let retrieved_v2 = retrieve_skills_v2(
         &payload.task,
         &packages,
@@ -703,7 +721,7 @@ async fn run_service_task(
         &payload.task,
         selected_skills,
         &loaded_bodies,
-        &provider,
+        provider.as_ref(),
         &mut policy_gate,
         &mut executor,
         &verifier,
@@ -1218,8 +1236,11 @@ pub async fn serve_uds(config: ServiceConfig, shutdown: Arc<AtomicBool>) -> Resu
 
     let state = Arc::new(ServiceState::new(
         auth_token,
+        config.provider,
         config.llama_url,
         config.model,
+        config.gemini_base_url,
+        config.gemini_model,
         Arc::clone(&shutdown),
     ));
 
@@ -1894,6 +1915,7 @@ fn present_native_ambient_overlay() {
         .arg(&script)
         .arg("--auto-hide")
         .env_remove("API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .spawn()
@@ -1923,8 +1945,11 @@ mod tests {
     fn enforces_max_concurrent_tasks_limit() {
         let state = Arc::new(ServiceState::new(
             "secret-token".to_owned(),
+            crate::config::ModelProviderSelection::Local,
             "http://127.0.0.1:8080".to_owned(),
             "llama-3.2-1b".to_owned(),
+            "https://generativelanguage.googleapis.com".to_owned(),
+            "gemini-4-hydrogen".to_owned(),
             Arc::new(AtomicBool::new(false)),
         ));
         {
@@ -1975,8 +2000,11 @@ mod tests {
 
         let state = Arc::new(ServiceState::new(
             "secret-token".to_owned(),
+            crate::config::ModelProviderSelection::Local,
             "http://127.0.0.1:8080".to_owned(),
             "llama-3.2-1b".to_owned(),
+            "https://generativelanguage.googleapis.com".to_owned(),
+            "gemini-4-hydrogen".to_owned(),
             Arc::new(AtomicBool::new(false)),
         ));
         state.voice_busy.store(true, Ordering::SeqCst);

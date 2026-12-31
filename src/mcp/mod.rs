@@ -249,7 +249,7 @@ async fn execute_stdio_rpc(
 ) -> Result<Value> {
     let mut child = Command::new(command)
         .args(args)
-        .env_remove("API_KEY")
+        .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

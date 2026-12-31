@@ -7,9 +7,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+#[clap(rename_all = "kebab-case")]
+pub enum ModelProviderSelection {
+    /// Automatically prefer Gemini when GEMINI_API_KEY is set, otherwise use local LLAMA_BASE_URL
+    #[default]
+    Auto,
+    /// Use Google Gemini Interactions API (requires GEMINI_API_KEY)
+    Gemini,
+    /// Force local OpenAI-compatible model server (LLAMA_BASE_URL / LLAMA_MODEL)
+    Local,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "forgeos", version, about = "Local-first desktop agent")]
 pub struct Cli {
+    /// Model provider selection: auto (prefer Gemini when GEMINI_API_KEY is set), gemini, or local
+    #[arg(long, env = "MODEL_PROVIDER", value_enum, default_value_t = ModelProviderSelection::Auto)]
+    pub provider: ModelProviderSelection,
+
     /// Base URL for the local OpenAI-compatible model server
     #[arg(long, env = "LLAMA_BASE_URL", default_value = "http://127.0.0.1:8080")]
     pub llama_url: String,
@@ -17,6 +33,18 @@ pub struct Cli {
     /// Model identifier served by the local model server
     #[arg(long, env = "LLAMA_MODEL", default_value = "general-assistant")]
     pub model: String,
+
+    /// Base URL for the Gemini API (used when provider resolves to Gemini)
+    #[arg(
+        long,
+        env = "GEMINI_BASE_URL",
+        default_value = "https://generativelanguage.googleapis.com"
+    )]
+    pub gemini_base_url: String,
+
+    /// Gemini model identifier (used when provider resolves to Gemini)
+    #[arg(long, env = "GEMINI_MODEL", default_value = "gemini-4-hydrogen")]
+    pub gemini_model: String,
 
     #[command(subcommand)]
     pub command: Command,
@@ -547,6 +575,101 @@ fn read_optional_env(key: &str) -> Result<Option<String>> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct GeminiSettings {
+    pub base_url: Url,
+    pub model: String,
+    pub api_key: String,
+}
+
+impl GeminiSettings {
+    pub fn from_values(base_url: &str, model: &str, api_key: String) -> Result<Self> {
+        let parsed_url = validate_gemini_base_url(base_url)?;
+        if model.trim().is_empty() {
+            anyhow::bail!("GEMINI_MODEL must not be empty");
+        }
+        if api_key.trim().is_empty() {
+            anyhow::bail!("GEMINI_API_KEY must not be empty");
+        }
+        Ok(Self {
+            base_url: parsed_url,
+            model: model.trim().to_owned(),
+            api_key: api_key.trim().to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ResolvedModelConfig {
+    Local(Settings),
+    Gemini(GeminiSettings),
+}
+
+impl ResolvedModelConfig {
+    pub fn resolve(
+        selection: ModelProviderSelection,
+        llama_url: &str,
+        llama_model: &str,
+        gemini_base_url: &str,
+        gemini_model: &str,
+    ) -> Result<Self> {
+        let gemini_api_key = read_optional_env("GEMINI_API_KEY")?;
+        Self::resolve_with_gemini_key(
+            selection,
+            llama_url,
+            llama_model,
+            gemini_base_url,
+            gemini_model,
+            gemini_api_key,
+        )
+    }
+
+    pub fn resolve_with_gemini_key(
+        selection: ModelProviderSelection,
+        llama_url: &str,
+        llama_model: &str,
+        gemini_base_url: &str,
+        gemini_model: &str,
+        gemini_api_key: Option<String>,
+    ) -> Result<Self> {
+        match selection {
+            ModelProviderSelection::Local => Ok(Self::Local(Settings::from_values(
+                llama_url,
+                llama_model,
+            )?)),
+            ModelProviderSelection::Gemini => {
+                let api_key = gemini_api_key.context(
+                    "MODEL_PROVIDER is set to 'gemini', but GEMINI_API_KEY is not set",
+                )?;
+                Ok(Self::Gemini(GeminiSettings::from_values(
+                    gemini_base_url,
+                    gemini_model,
+                    api_key,
+                )?))
+            }
+            ModelProviderSelection::Auto => {
+                if let Some(api_key) = gemini_api_key {
+                    Ok(Self::Gemini(GeminiSettings::from_values(
+                        gemini_base_url,
+                        gemini_model,
+                        api_key,
+                    )?))
+                } else {
+                    Ok(Self::Local(Settings::from_values(llama_url, llama_model)?))
+                }
+            }
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Local(s) => s.model.clone(),
+            Self::Gemini(g) => format!("gemini:{}", g.model),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Settings {
     pub base_url: Url,
     pub model: String,
@@ -615,6 +738,34 @@ fn validate_base_url(raw_url: &str) -> Result<Url> {
     Ok(url)
 }
 
+fn validate_gemini_base_url(raw_url: &str) -> Result<Url> {
+    let mut url =
+        Url::parse(raw_url).context("GEMINI_BASE_URL must be an absolute HTTP or HTTPS URL")?;
+
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        anyhow::bail!(
+            "GEMINI_BASE_URL must be an HTTP(S) URL without embedded credentials, query, or fragment"
+        );
+    }
+
+    let host = url.host_str().unwrap_or_default();
+    if url.scheme() == "http" && !is_local_model_host(host) {
+        anyhow::bail!("Use HTTPS for a non-loopback GEMINI_BASE_URL");
+    }
+
+    let path = url.path().trim_end_matches('/').to_owned();
+    if !path.is_empty() {
+        url.set_path(&path);
+    }
+    Ok(url)
+}
+
 pub fn load_dotenv() -> Result<()> {
     if Path::new(".env").exists() {
         dotenvy::from_path(".env").context("Could not load .env")?;
@@ -664,5 +815,57 @@ mod tests {
             GatewayMemoryMode::SessionOnly
         );
         assert!(GatewayMemoryMode::parse("invalid").is_err());
+    }
+
+    #[test]
+    fn resolves_provider_with_backward_compatibility() {
+        // Auto without GEMINI_API_KEY falls back to local.
+        let local = ResolvedModelConfig::resolve_with_gemini_key(
+            ModelProviderSelection::Auto,
+            "http://127.0.0.1:8080",
+            "general-assistant",
+            "https://generativelanguage.googleapis.com",
+            "gemini-4-hydrogen",
+            None,
+        )
+        .unwrap();
+        assert!(matches!(local, ResolvedModelConfig::Local(_)));
+        assert_eq!(local.display_label(), "general-assistant");
+
+        // Auto with GEMINI_API_KEY selects Gemini.
+        let gem = ResolvedModelConfig::resolve_with_gemini_key(
+            ModelProviderSelection::Auto,
+            "http://127.0.0.1:8080",
+            "general-assistant",
+            "https://generativelanguage.googleapis.com",
+            "gemini-4-hydrogen",
+            Some("AQ.test-key".to_owned()),
+        )
+        .unwrap();
+        assert!(matches!(gem, ResolvedModelConfig::Gemini(_)));
+        assert_eq!(gem.display_label(), "gemini:gemini-4-hydrogen");
+
+        // Explicit local ignores GEMINI_API_KEY.
+        let forced_local = ResolvedModelConfig::resolve_with_gemini_key(
+            ModelProviderSelection::Local,
+            "http://127.0.0.1:8080",
+            "general-assistant",
+            "https://generativelanguage.googleapis.com",
+            "gemini-4-hydrogen",
+            Some("AQ.test-key".to_owned()),
+        )
+        .unwrap();
+        assert!(matches!(forced_local, ResolvedModelConfig::Local(_)));
+
+        // Explicit gemini without GEMINI_API_KEY errors clearly.
+        assert!(ResolvedModelConfig::resolve_with_gemini_key(
+            ModelProviderSelection::Gemini,
+            "http://127.0.0.1:8080",
+            "general-assistant",
+            "https://generativelanguage.googleapis.com",
+            "gemini-4-hydrogen",
+            None,
+        )
+        .is_err());
     }
 }

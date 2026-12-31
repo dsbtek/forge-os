@@ -367,7 +367,7 @@ pub fn record_ephemeral_wav_with_level(
         cmd.args(["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav"])
             .arg(&tmp_path);
     }
-    cmd.env_remove("API_KEY")
+    cmd.env_remove("API_KEY").env_remove("GEMINI_API_KEY")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -486,7 +486,7 @@ impl TextToSpeech for LocalSystemTts {
             };
             let status = Command::new(bin)
                 .arg(trimmed)
-                .env_remove("API_KEY")
+                .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                 .status()
                 .with_context(|| format!("Could not invoke local TTS backend '{bin}'"))?;
             if !status.success() {
@@ -807,7 +807,7 @@ impl TextToSpeech for GatewayTtsAdapter {
             }
             let status = Command::new(player)
                 .arg(&tmp_path)
-                .env_remove("API_KEY")
+                .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
                 .status();
             let _ = fs::remove_file(&tmp_path);
             let status = status.with_context(|| format!("Could not invoke audio player '{player}'"))?;

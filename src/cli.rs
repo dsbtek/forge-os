@@ -28,7 +28,8 @@ use crate::{
     },
     config::{
         Cli, Command, DraftsCommand, HistoryCommand, LearningCommand, McpCommand, MemoryCommand,
-        PolicyCommand, ServiceCommand, Settings, SkillsV2Command, VoiceCommand,
+        PolicyCommand, ResolvedModelConfig, ServiceCommand, Settings, SkillsV2Command,
+        VoiceCommand,
     },
     desktop::{
         self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent, SnapshotRegistry,
@@ -38,7 +39,8 @@ use crate::{
     mcp,
     memory::{self, MemoryKind},
     model::{
-        provider::BoxFuture, EgressClass, EgressPolicy, ModelClient, OpenAiCompatibleProvider,
+        build_model_provider, provider::BoxFuture, EgressClass, EgressPolicy,
+        GeminiInteractionsProvider, ModelClient,
     },
     planning::Plan,
     policy::{
@@ -79,9 +81,39 @@ pub async fn run() -> Result<()> {
     crate::observability::init_tracing(tracing_mode);
     match cli.command {
         Command::CheckModel => {
-            let model = ModelClient::new(Settings::from_values(&cli.llama_url, &cli.model)?)?;
-            model.check_health().await?;
-            println!("Configured model server is reachable.");
+            let resolved = ResolvedModelConfig::resolve(
+                cli.provider,
+                &cli.llama_url,
+                &cli.model,
+                &cli.gemini_base_url,
+                &cli.gemini_model,
+            )?;
+            match resolved {
+                ResolvedModelConfig::Gemini(gemini) => {
+                    let provider = GeminiInteractionsProvider::new(
+                        gemini.clone(),
+                        EgressPolicy::CloudOptIn {
+                            allow_task_text: true,
+                            allow_redacted_snapshots: true,
+                            allow_screenshots: false,
+                        },
+                    )?;
+                    provider.check_health().await?;
+                    println!(
+                        "Configured Gemini model '{}' is reachable (v1beta/interactions).",
+                        gemini.model
+                    );
+                }
+                ResolvedModelConfig::Local(settings) => {
+                    let model_name = settings.model.clone();
+                    let model = ModelClient::new(settings)?;
+                    model.check_health().await?;
+                    println!(
+                        "Configured local model server ('{}') is reachable.",
+                        model_name
+                    );
+                }
+            }
         }
         Command::Skills => {
             println!("{}", serde_json::to_string_pretty(&catalog())?);
@@ -630,8 +662,18 @@ pub async fn run() -> Result<()> {
                 "Accepted planning task",
             );
             let docs = skills::load_active_skill_documents()?;
-            let model = ModelClient::new(Settings::from_values(&cli.llama_url, &cli.model)?)?;
-            let retrieved = skills::retrieve_skills(&task, &docs, Some(&model), 3).await;
+            let resolved = ResolvedModelConfig::resolve(
+                cli.provider,
+                &cli.llama_url,
+                &cli.model,
+                &cli.gemini_base_url,
+                &cli.gemini_model,
+            )?;
+            let local_client = match &resolved {
+                ResolvedModelConfig::Local(settings) => Some(ModelClient::new(settings.clone())?),
+                ResolvedModelConfig::Gemini(_) => None,
+            };
+            let retrieved = skills::retrieve_skills(&task, &docs, local_client.as_ref(), 3).await;
             if !retrieved.is_empty() {
                 let labels: Vec<_> = retrieved
                     .iter()
@@ -674,7 +716,26 @@ pub async fn run() -> Result<()> {
                 );
                 Plan::needs_clarification(question)
             } else {
-                let proposal = model.plan(&task, &retrieved).await?;
+                let proposal = match &resolved {
+                    ResolvedModelConfig::Gemini(gemini) => {
+                        let provider = GeminiInteractionsProvider::new(
+                            gemini.clone(),
+                            EgressPolicy::CloudOptIn {
+                                allow_task_text: true,
+                                allow_redacted_snapshots: true,
+                                allow_screenshots: false,
+                            },
+                        )?;
+                        provider.plan(&task, &retrieved).await?
+                    }
+                    ResolvedModelConfig::Local(_) => {
+                        local_client
+                            .as_ref()
+                            .expect("local_client initialized for local provider")
+                            .plan(&task, &retrieved)
+                            .await?
+                    }
+                };
                 validate_plan_for_task(&task, &proposal)?;
                 trace.record(
                     LifecycleStage::Plan,
@@ -841,8 +902,11 @@ pub async fn run() -> Result<()> {
                 let config = ServiceConfig {
                     socket_path: default_socket_path()?,
                     token_path: default_token_path()?,
+                    provider: cli.provider,
                     llama_url: cli.llama_url,
                     model: cli.model,
+                    gemini_base_url: cli.gemini_base_url,
+                    gemini_model: cli.gemini_model,
                 };
                 serve_uds(config, Arc::new(AtomicBool::new(false))).await?;
             }
@@ -1030,24 +1094,22 @@ pub async fn run() -> Result<()> {
             if task.trim().is_empty() {
                 anyhow::bail!("Task must not be empty");
             }
-            let settings = Settings::from_values(&cli.llama_url, &cli.model)?;
-            let egress_policy = if cloud_opt_in {
-                EgressPolicy::CloudOptIn {
-                    allow_task_text: true,
-                    allow_redacted_snapshots: true,
-                    allow_screenshots: false,
-                }
-            } else {
-                EgressPolicy::LocalOnly
-            };
-            let provider = OpenAiCompatibleProvider::new(settings, egress_policy)?;
+            let resolved = ResolvedModelConfig::resolve(
+                cli.provider,
+                &cli.llama_url,
+                &cli.model,
+                &cli.gemini_base_url,
+                &cli.gemini_model,
+            )?;
+            let provider = build_model_provider(&resolved, cloud_opt_in)?;
 
             // Level 1 progressive disclosure: retrieve v2 skills by metadata only & check policy.
             let policy = tool_config::status()?;
             let packages = discover_skill_packages().unwrap_or_default();
-            let model_for_retrieval = Settings::from_values(&cli.llama_url, &cli.model)
-                .ok()
-                .and_then(|s| ModelClient::new(s).ok());
+            let model_for_retrieval = match &resolved {
+                ResolvedModelConfig::Local(settings) => ModelClient::new(settings.clone()).ok(),
+                ResolvedModelConfig::Gemini(_) => None,
+            };
             let retrieved_v2 = retrieve_skills_v2(
                 &task,
                 &packages,
@@ -1120,7 +1182,7 @@ pub async fn run() -> Result<()> {
                 &task,
                 selected_skills,
                 &loaded_bodies,
-                &provider,
+                provider.as_ref(),
                 &mut policy_gate,
                 &mut executor,
                 &verifier,

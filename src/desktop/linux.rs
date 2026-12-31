@@ -51,7 +51,7 @@ pub fn launch(target: LaunchTarget) -> Result<u32> {
     let spec = launch_spec(target);
     let child = Command::new(spec.program)
         .args(spec.args)
-        .env_remove("API_KEY")
+        .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -69,7 +69,7 @@ pub fn navigate(url: &str) -> Result<u32> {
     let spec = navigation_spec(url);
     let child = Command::new(spec.program)
         .args(spec.args)
-        .env_remove("API_KEY")
+        .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -96,7 +96,7 @@ pub async fn scroll_active_window(
     };
     let status = Command::new("xdotool")
         .args(["click", "--repeat", &amount.to_string(), button])
-        .env_remove("API_KEY")
+        .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
         .status()
         .context(
             "ui.scroll requires `xdotool` on X11 (Wayland restricts synthetic pointer scrolling)",
@@ -114,7 +114,7 @@ pub async fn press_key_chord(target: LaunchTarget, key: &str) -> Result<()> {
     let xdo_key = key.replace("Ctrl+", "ctrl+");
     let status = Command::new("xdotool")
         .args(["key", "--clearmodifiers", &xdo_key])
-        .env_remove("API_KEY")
+        .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
         .status()
         .context(
             "ui.key requires `xdotool` on X11 (Wayland restricts synthetic keyboard injection)",
@@ -141,7 +141,7 @@ pub async fn capture_target_window_screenshot(target: LaunchTarget) -> Result<Sc
     let status = Command::new("gnome-screenshot")
         .args(["-w", "-f"])
         .arg(&out_path)
-        .env_remove("API_KEY")
+        .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
         .status()
         .context(
             "Target-window screenshot capture requires `gnome-screenshot` on the current Linux desktop",
