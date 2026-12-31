@@ -1,6 +1,7 @@
 const overlayState = {
   snapshot: null,
   lastTranscript: null,
+  lastAssistantReply: null,
   activeApprovalTaskId: null,
   activeCancelTaskId: null,
   effectiveState: 'idle',
@@ -307,10 +308,14 @@ function renderOverlay() {
     approvalPanel.hidden = true;
   }
 
-  if (eff.transcript && eff.transcript !== overlayState.lastTranscript && eff.state === 'complete') {
+  if (eff.transcript && eff.transcript !== overlayState.lastTranscript) {
     overlayState.lastTranscript = eff.transcript;
-    showInputForm(eff.transcript);
-    setFeedback('Transcript ready — edit or press Send.');
+    setFeedback(`Heard: "${eff.transcript}"`);
+  }
+  const latestReply = snap.voice?.overlay?.assistant_reply;
+  if (latestReply && latestReply !== overlayState.lastAssistantReply) {
+    overlayState.lastAssistantReply = latestReply;
+    setFeedback(latestReply);
   }
 
   startOrStopAnimation();

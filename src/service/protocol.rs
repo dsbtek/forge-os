@@ -144,6 +144,8 @@ pub struct VoiceConfigSetPayload {
     #[serde(default)]
     pub wake_enabled: Option<bool>,
     #[serde(default)]
+    pub wake_phrase: Option<String>,
+    #[serde(default)]
     pub muted: Option<bool>,
 }
 

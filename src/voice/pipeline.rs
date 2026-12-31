@@ -74,6 +74,17 @@ pub enum VoiceSessionState {
     Cancelled,
 }
 
+impl VoiceSessionState {
+    /// States in which no active voice capture, thinking, or speaking is in progress,
+    /// so the background wake-word loop is eligible to listen for the wake phrase.
+    pub fn is_wake_eligible(self) -> bool {
+        matches!(
+            self,
+            Self::Idle | Self::Complete | Self::Cancelled | Self::Error
+        )
+    }
+}
+
 /// Accessible ambient overlay projection (TDD §4.2 & §5.2).
 /// Colour is never the sole status signal: every state carries an explicit text label and controls.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -165,6 +176,10 @@ impl VoiceSessionMachine {
 
     pub fn set_assistant_reply(&mut self, reply: Option<String>) {
         self.assistant_reply = reply.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
+    }
+
+    pub fn last_assistant_reply(&self) -> Option<&str> {
+        self.assistant_reply.as_deref()
     }
 
     /// Immediate stop/cancel/interrupt from any state.
@@ -332,6 +347,25 @@ fn read_wav_tail_rms(path: &Path) -> f32 {
     compute_pcm_rms_normalized(&buf)
 }
 
+/// Compute the peak normalized RMS across 50ms windows of a 16kHz mono s16le WAV buffer.
+/// Returns `0.0` if the buffer has no PCM samples beyond the 44-byte WAV header.
+/// Used to skip sending pure silence to STT during background wake-word listening.
+pub fn wav_pcm_peak_rms(wav_bytes: &[u8]) -> f32 {
+    if wav_bytes.len() <= 44 {
+        return 0.0;
+    }
+    const WINDOW_BYTES: usize = 1600; // ~50 ms of 16 kHz mono s16le
+    let pcm = &wav_bytes[44..];
+    let mut peak = 0.0f32;
+    for chunk in pcm.chunks(WINDOW_BYTES) {
+        let rms = compute_pcm_rms_normalized(chunk);
+        if rms > peak {
+            peak = rms;
+        }
+    }
+    peak
+}
+
 /// Record a bounded ephemeral mono 16kHz WAV clip from the local microphone using `pw-record` or `arecord`.
 /// Stops early when `stop_flag` becomes true and immediately deletes the temporary file from disk
 /// so no raw audio is retained by default.
@@ -339,10 +373,31 @@ pub fn record_ephemeral_wav(max_duration: Duration, stop_flag: &AtomicBool) -> R
     record_ephemeral_wav_with_level(max_duration, stop_flag, None)
 }
 
+/// Record a wake-word listening chunk: captures `base_duration` and, if speech is still active
+/// at the end of the window, extends up to `max_extension` so a spoken wake phrase + command
+/// is not sliced in half at a chunk boundary.
+pub fn record_wake_chunk(
+    base_duration: Duration,
+    max_extension: Duration,
+    stop_flag: &AtomicBool,
+    audio_level_out: Option<&AtomicU32>,
+) -> Result<AudioInput> {
+    record_ephemeral_wav_adaptive(base_duration, max_extension, stop_flag, audio_level_out)
+}
+
 /// Same as `record_ephemeral_wav`, while optionally publishing transient smoothed RMS amplitude
 /// (`0.0..=1.0` stored as `f32::to_bits()`) into `audio_level_out` for voice-reactive UI feedback.
 pub fn record_ephemeral_wav_with_level(
     max_duration: Duration,
+    stop_flag: &AtomicBool,
+    audio_level_out: Option<&AtomicU32>,
+) -> Result<AudioInput> {
+    record_ephemeral_wav_adaptive(max_duration, Duration::ZERO, stop_flag, audio_level_out)
+}
+
+fn record_ephemeral_wav_adaptive(
+    base_duration: Duration,
+    max_extension: Duration,
     stop_flag: &AtomicBool,
     audio_level_out: Option<&AtomicU32>,
 ) -> Result<AudioInput> {
@@ -367,7 +422,13 @@ pub fn record_ephemeral_wav_with_level(
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
-        match record_with_single_backend(recorder, max_duration, stop_flag, audio_level_out) {
+        match record_with_single_backend(
+            recorder,
+            base_duration,
+            max_extension,
+            stop_flag,
+            audio_level_out,
+        ) {
             Ok(audio) => return Ok(audio),
             Err(err) => {
                 debug!(
@@ -388,7 +449,8 @@ pub fn record_ephemeral_wav_with_level(
 
 fn record_with_single_backend(
     recorder: &str,
-    max_duration: Duration,
+    base_duration: Duration,
+    max_extension: Duration,
     stop_flag: &AtomicBool,
     audio_level_out: Option<&AtomicU32>,
 ) -> Result<AudioInput> {
@@ -428,17 +490,34 @@ fn record_with_single_backend(
         .spawn()
         .with_context(|| format!("Could not start microphone recorder '{recorder}'"))?;
     let pid = child.id();
-    let deadline = Instant::now() + max_duration;
+    let base_deadline = Instant::now() + base_duration;
+    let hard_deadline = base_deadline + max_extension;
     let mut exited_early: Option<std::process::ExitStatus> = None;
+    let mut silent_tail_ticks: u32 = 0;
 
-    while Instant::now() < deadline && !stop_flag.load(Ordering::Relaxed) {
+    while !stop_flag.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= hard_deadline {
+            break;
+        }
         if let Ok(Some(status)) = child.try_wait() {
             exited_early = Some(status);
             break;
         }
+        let level = read_wav_tail_rms(&tmp_path);
         if let Some(level_atom) = audio_level_out {
-            let level = read_wav_tail_rms(&tmp_path);
             level_atom.store(level.to_bits(), Ordering::Relaxed);
+        }
+        if now >= base_deadline {
+            // In extension window: stop once the user pauses for ~250ms (5 ticks * 50ms).
+            if level < 0.025 {
+                silent_tail_ticks += 1;
+                if silent_tail_ticks >= 5 {
+                    break;
+                }
+            } else {
+                silent_tail_ticks = 0;
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -515,7 +594,7 @@ fn record_with_single_backend(
     })
 }
 
-/// Case-insensitive, punctuation-tolerant wake-phrase detector.
+/// Case-insensitive, punctuation-tolerant, STT-drift-tolerant wake-phrase detector.
 /// Returns `Some(remainder)` when `wake_phrase` is detected in `transcript` (where `remainder`
 /// is any inline command spoken immediately after the wake phrase, or empty if only the wake phrase was spoken).
 pub fn match_wake_phrase(transcript: &str, wake_phrase: &str) -> Option<String> {
@@ -531,16 +610,89 @@ pub fn match_wake_phrase(transcript: &str, wake_phrase: &str) -> Option<String> 
         return None;
     }
     let transcript_words = normalize_words(transcript);
-    if transcript_words.len() < wake_words.len() {
+    if transcript_words.is_empty() {
         return None;
     }
-    for i in 0..=(transcript_words.len() - wake_words.len()) {
-        if transcript_words[i..i + wake_words.len()] == wake_words[..] {
-            let remainder = transcript_words[i + wake_words.len()..].join(" ");
-            return Some(remainder);
+
+    // 1. Exact normalized multi-word match (fast path).
+    if transcript_words.len() >= wake_words.len() {
+        for i in 0..=(transcript_words.len() - wake_words.len()) {
+            if transcript_words[i..i + wake_words.len()] == wake_words[..] {
+                let remainder = transcript_words[i + wake_words.len()..].join(" ");
+                return Some(remainder);
+            }
         }
     }
+
+    // 2. Merged compound token match (e.g., "heyforge" matching "hey forge").
+    if wake_words.len() >= 2 {
+        let joined_wake = wake_words.concat();
+        for (i, w) in transcript_words.iter().enumerate() {
+            if *w == joined_wake || (joined_wake.len() >= 6 && levenshtein_ascii(w, &joined_wake) <= 1) {
+                let remainder = transcript_words[i + 1..].join(" ");
+                return Some(remainder);
+            }
+        }
+    }
+
+    // 3. Phonetic / STT-drift-tolerant multi-word match (e.g. "hey forj", "hi forge", "hey forged").
+    if transcript_words.len() >= wake_words.len() {
+        for i in 0..=(transcript_words.len() - wake_words.len()) {
+            let window = &transcript_words[i..i + wake_words.len()];
+            let all_match = window
+                .iter()
+                .zip(wake_words.iter())
+                .enumerate()
+                .all(|(idx, (heard, target))| wake_word_token_matches(heard, target, idx == 0 && wake_words.len() > 1));
+            if all_match {
+                let remainder = transcript_words[i + wake_words.len()..].join(" ");
+                return Some(remainder);
+            }
+        }
+    }
+
     None
+}
+
+fn wake_word_token_matches(heard: &str, target: &str, is_greeting_prefix: bool) -> bool {
+    if heard == target {
+        return true;
+    }
+    if is_greeting_prefix && target == "hey" {
+        return matches!(heard, "hi" | "ok" | "okay" | "hay" | "he" | "a");
+    }
+    if target == "forge" {
+        if matches!(heard, "forj" | "forged" | "forges" | "ford" | "four" | "fort" | "fords") {
+            return true;
+        }
+    }
+    // Allow 1-edit typo on distinctive words (>= 4 chars) to handle minor STT drift.
+    if target.len() >= 4 && heard.len() >= 4 && levenshtein_ascii(heard, target) <= 1 {
+        return true;
+    }
+    false
+}
+
+fn levenshtein_ascii(a: &str, b: &str) -> usize {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }
 
 fn first_on_path(candidates: &[&'static str]) -> Option<&'static str> {
@@ -872,21 +1024,25 @@ impl TextToSpeech for GatewayTtsAdapter {
                 });
             }
 
-            // Ephemeral private playback: write 0600 temp WAV, play, and immediately delete.
+            // Ephemeral private playback: write 0600 temp WAV, try available players in order, and immediately delete.
             let prefer_pulse = std::env::var("PULSE_SERVER")
                 .ok()
                 .is_some_and(|v| v.trim().starts_with("tcp:"));
-            let players: [&'static str; 3] = if prefer_pulse {
+            let order: [&'static str; 3] = if prefer_pulse {
                 ["paplay", "pw-play", "aplay"]
             } else {
                 ["pw-play", "paplay", "aplay"]
             };
-            let Some(player) = first_on_path(&players) else {
+            let players: Vec<&'static str> = order
+                .into_iter()
+                .filter(|bin| first_on_path(&[*bin]).is_some())
+                .collect();
+            if players.is_empty() {
                 bail!(
                     "Gateway TTS synthesized {} bytes, but no local WAV player (pw-play, paplay, aplay) was found; pass --output <path> to save it",
                     wav_bytes.len()
                 );
-            };
+            }
             static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
             let tmp_dir = data_home_directory()?.join("forgeos").join("tmp-audio");
             ensure_private_directory(&tmp_dir, "temporary audio")?;
@@ -900,15 +1056,34 @@ impl TextToSpeech for GatewayTtsAdapter {
                 f.write_all(&wav_bytes)?;
                 f.sync_all()?;
             }
-            let status = Command::new(player)
-                .arg(&tmp_path)
-                .env_remove("API_KEY").env_remove("GEMINI_API_KEY")
-                .status();
-            let _ = fs::remove_file(&tmp_path);
-            let status = status.with_context(|| format!("Could not invoke audio player '{player}'"))?;
-            if !status.success() {
-                bail!("Audio player '{player}' exited with status {status}");
+            let mut errors: Vec<String> = Vec::new();
+            let mut played_by: Option<&'static str> = None;
+            for player in players {
+                match Command::new(player)
+                    .arg(&tmp_path)
+                    .env_remove("API_KEY")
+                    .env_remove("GEMINI_API_KEY")
+                    .status()
+                {
+                    Ok(status) if status.success() => {
+                        played_by = Some(player);
+                        break;
+                    }
+                    Ok(status) => {
+                        errors.push(format!("{player}: exited with {status}"));
+                    }
+                    Err(err) => {
+                        errors.push(format!("{player}: {err}"));
+                    }
+                }
             }
+            let _ = fs::remove_file(&tmp_path);
+            let Some(player) = played_by else {
+                bail!(
+                    "All audio players failed ({})",
+                    errors.join("; ")
+                );
+            };
             Ok(AudioOutput {
                 spoken_chars: trimmed.chars().count(),
                 backend: format!("gateway:{GATEWAY_AUDIO_MODEL} ({player})"),
@@ -956,6 +1131,49 @@ mod tests {
             Some(String::new())
         );
         assert_eq!(match_wake_phrase("Hello world", "Hey Forge"), None);
+
+        // STT phonetic drift & merged-token tolerance
+        assert_eq!(
+            match_wake_phrase("Hi, forj, check git status", "Hey Forge"),
+            Some("check git status".to_owned())
+        );
+        assert_eq!(
+            match_wake_phrase("Hey forged open firefox", "Hey Forge"),
+            Some("open firefox".to_owned())
+        );
+        assert_eq!(
+            match_wake_phrase("HeyForge status", "Hey Forge"),
+            Some("status".to_owned())
+        );
+        assert_eq!(match_wake_phrase("Open Firefox please", "Hey Forge"), None);
+    }
+
+    #[test]
+    fn wake_eligibility_includes_terminal_and_idle_states_only() {
+        assert!(VoiceSessionState::Idle.is_wake_eligible());
+        assert!(VoiceSessionState::Complete.is_wake_eligible());
+        assert!(VoiceSessionState::Cancelled.is_wake_eligible());
+        assert!(VoiceSessionState::Error.is_wake_eligible());
+        assert!(!VoiceSessionState::Listening.is_wake_eligible());
+        assert!(!VoiceSessionState::Transcribing.is_wake_eligible());
+        assert!(!VoiceSessionState::Speaking.is_wake_eligible());
+        assert!(!VoiceSessionState::Planning.is_wake_eligible());
+    }
+
+    #[test]
+    fn computes_wav_peak_rms_ignoring_header() {
+        let mut silent_wav = vec![0u8; 44 + 3200];
+        assert_eq!(super::wav_pcm_peak_rms(&silent_wav), 0.0);
+
+        // Inject a short loud burst into the second window
+        for i in 0..800 {
+            let sample = ((i as f32 * 0.2).sin() * 16_000.0) as i16;
+            let bytes = sample.to_le_bytes();
+            silent_wav[44 + 1600 + i * 2] = bytes[0];
+            silent_wav[44 + 1600 + i * 2 + 1] = bytes[1];
+        }
+        let peak = super::wav_pcm_peak_rms(&silent_wav);
+        assert!(peak > 0.3, "expected peak > 0.3, got {peak}");
     }
 
     #[test]

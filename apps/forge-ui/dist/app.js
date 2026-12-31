@@ -1,4 +1,4 @@
-const state = { snapshot: null, activeTab: 'home', lastTranscript: null };
+const state = { snapshot: null, activeTab: 'home', lastTranscript: null, lastAssistantReply: null };
 
 async function api(kind, payload = {}) {
   const res = await fetch('/api/ipc', {
@@ -82,16 +82,24 @@ function render() {
   if (overlay && voiceBtn) {
     const isListening = overlay.state === 'listening' || overlay.state === 'wake_detected';
     const isTranscribing = overlay.state === 'transcribing';
-    voiceBtn.textContent = isListening ? 'Stop Mic' : isTranscribing ? 'Cancel STT' : 'Voice';
-    voiceBtn.setAttribute('aria-pressed', String(isListening || isTranscribing));
+    const isSpeaking = overlay.state === 'speaking';
+    voiceBtn.textContent = isListening
+      ? 'Stop Mic'
+      : isTranscribing
+        ? 'Cancel STT'
+        : isSpeaking
+          ? 'Interrupt'
+          : 'Voice';
+    voiceBtn.setAttribute('aria-pressed', String(isListening || isTranscribing || isSpeaking));
     if (overlay.transcript && overlay.transcript !== state.lastTranscript) {
       state.lastTranscript = overlay.transcript;
-      const input = document.getElementById('task-input');
-      if (input && !input.value.trim()) {
-        input.value = overlay.transcript;
-      }
       document.getElementById('submit-feedback').textContent =
-        `Heard: "${overlay.transcript}" — edit or press Run Task.`;
+        `Heard: "${overlay.transcript}"`;
+    }
+    if (overlay.assistant_reply && overlay.assistant_reply !== state.lastAssistantReply) {
+      state.lastAssistantReply = overlay.assistant_reply;
+      document.getElementById('submit-feedback').textContent =
+        `Supervisor: ${overlay.assistant_reply}`;
     }
   }
   document.getElementById('cloud-status-pill').textContent = snap.cloud_learning?.enabled ? 'On' : 'Off';
@@ -155,19 +163,41 @@ function render() {
     platform: snap.platform,
   }, null, 2);
 
-  // Voice settings toggles
+  // Voice settings toggles (skip overwriting while user is editing wake phrase input)
   const vc = snap.voice?.config;
-  if (vc) {
+  const activeEl = document.activeElement;
+  const editingWakePhrase = activeEl && activeEl.id === 'wake-phrase-input';
+  if (vc && !editingWakePhrase) {
     const toggleRow = (label, field, enabled) => `<div class="list-item"><div class="row-between">
       <span><strong>${label}</strong> <span class="badge ${enabled ? 'badge-ok' : 'badge-muted'}">${enabled ? 'enabled' : 'disabled'}</span></span>
       <button class="btn ${enabled ? 'btn-secondary' : 'btn-primary'}" data-voice-field="${field}" data-voice-val="${!enabled}">${enabled ? 'Disable' : 'Enable'}</button>
+    </div></div>`;
+    const wakePhraseRow = `<div class="list-item"><div class="row-between" style="gap:10px;flex-wrap:wrap">
+      <label for="wake-phrase-input"><strong>Wake Phrase</strong></label>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input id="wake-phrase-input" type="text" value="${escapeHtml(vc.wake_phrase)}" maxlength="64" style="min-width:180px" />
+        <button id="save-wake-phrase-btn" class="btn btn-primary" type="button">Save</button>
+      </div>
     </div></div>`;
     document.getElementById('voice-settings-list').innerHTML = [
       toggleRow('Speech-to-Text (STT)', 'stt_enabled', vc.stt_enabled),
       toggleRow('Text-to-Speech (TTS)', 'tts_enabled', vc.tts_enabled),
       toggleRow(`Wake Word ("${escapeHtml(vc.wake_phrase)}")`, 'wake_enabled', vc.wake_enabled),
+      wakePhraseRow,
       toggleRow('Microphone Mute', 'muted', vc.muted),
     ].join('');
+  }
+
+  // Voice commands catalog
+  const voiceCmdsEl = document.getElementById('voice-commands-list');
+  if (voiceCmdsEl) {
+    const cmds = snap.voice?.commands || [];
+    voiceCmdsEl.innerHTML = cmds.map((c) => `<div class="list-item">
+      <div class="row-between">
+        <strong>${escapeHtml(c.phrase)}</strong>
+        <span class="small muted">${escapeHtml(c.action)}</span>
+      </div>
+    </div>`).join('') || '<p class="muted">No voice commands registered.</p>';
   }
 
   // Policies
@@ -222,7 +252,7 @@ document.getElementById('task-form').addEventListener('submit', async (e) => {
 document.getElementById('voice-toggle-btn').addEventListener('click', async () => {
   const feedback = document.getElementById('submit-feedback');
   const currentState = state.snapshot?.voice?.overlay?.state;
-  const isActiveVoice = ['listening', 'wake_detected', 'transcribing'].includes(currentState);
+  const isActiveVoice = ['listening', 'wake_detected', 'transcribing', 'speaking'].includes(currentState);
   try {
     const res = await api(isActiveVoice ? 'voice.session.stop' : 'voice.session.start');
     if (state.snapshot?.voice && res.overlay) {
@@ -272,6 +302,15 @@ document.body.addEventListener('click', async (e) => {
     const val = e.target.dataset.voiceVal === 'true';
     await api('voice.config.set', { [voiceField]: val });
     await refresh();
+    return;
+  }
+  if (e.target.id === 'save-wake-phrase-btn') {
+    const input = document.getElementById('wake-phrase-input');
+    const phrase = input ? input.value.trim() : '';
+    if (phrase.length >= 2) {
+      await api('voice.config.set', { wake_phrase: phrase });
+      await refresh();
+    }
   }
 });
 

@@ -8,6 +8,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+pub mod commands;
 pub mod pipeline;
 
 use crate::storage::{create_private_file, data_home_directory, ensure_private_directory};

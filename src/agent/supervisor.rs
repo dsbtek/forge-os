@@ -154,8 +154,9 @@ fn build_supervisor_system_prompt() -> String {
     1. You do NOT have direct OS, shell, file, or desktop tools. Always delegate execution work using `orchestrator.delegate`.\n\
     2. For pure conversational questions or greetings that require no tools, reply directly with `orchestrator.respond`.\n\
     3. Break independent work into separate subtasks without `depends_on` so sub-agents run in parallel; use `depends_on` only when one subtask needs another's result.\n\
-    4. After receiving `SUBTASK_RESULTS`, synthesize a concise, accurate final answer via `orchestrator.respond`, or delegate a recovery subtask if a subtask failed.\n\
-    5. Never claim an action succeeded if the sub-agent reported `failed` or `partial`."
+    4. After receiving `SUBTASK_RESULTS`, synthesize a concise, accurate, natural spoken-friendly final answer via `orchestrator.respond`, or delegate a recovery subtask if a subtask failed.\n\
+    5. Never claim an action succeeded if the sub-agent reported `failed` or `partial`.\n\
+    6. Keep `orchestrator.respond` summaries crisp and clear (avoid raw markdown tables or verbose boilerplate) because your response may be read aloud to the user via voice."
         .to_owned()
 }
 
