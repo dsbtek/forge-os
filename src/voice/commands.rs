@@ -125,8 +125,24 @@ pub fn parse_voice_command(raw: &str, has_pending_approval: bool) -> Option<Voic
     if has_pending_approval {
         if matches!(
             norm.as_str(),
-            "yes" | "yeah" | "yep" | "approve" | "approve it" | "yes approve" | "confirm"
-                | "confirmed" | "go ahead" | "allow" | "proceed" | "do it"
+            "yes"
+                | "yeah"
+                | "yep"
+                | "sure"
+                | "ok"
+                | "okay"
+                | "approve"
+                | "approve it"
+                | "yes approve"
+                | "yes go ahead"
+                | "yes please"
+                | "yes do it"
+                | "confirm"
+                | "confirmed"
+                | "go ahead"
+                | "allow"
+                | "proceed"
+                | "do it"
         ) {
             return Some(VoiceCommand::ApprovePending);
         }

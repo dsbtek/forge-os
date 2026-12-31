@@ -41,7 +41,7 @@ use crate::{
     storage::ensure_private_directory,
     voice::{
         self,
-        commands::{is_voice_dismiss_phrase, parse_voice_command, voice_command_catalog, VoiceCommand},
+        commands::{parse_voice_command, voice_command_catalog, VoiceCommand},
         pipeline::{
             match_wake_phrase, record_ephemeral_wav_with_level, record_wake_chunk,
             wav_pcm_peak_rms, GatewaySttAdapter, GatewayTtsAdapter, LocalSystemTts, SpeechToText,
@@ -167,10 +167,6 @@ impl ServiceState {
 
     fn current_audio_level(&self) -> f32 {
         f32::from_bits(self.voice_audio_level.load(Ordering::Relaxed))
-    }
-
-    pub fn submit_task_internal(self: &Arc<Self>, payload: TaskSubmitPayload) -> Result<String> {
-        self.submit_task_with_voice_mode(payload, false)
     }
 
     pub fn submit_task_with_voice_mode(
@@ -2654,9 +2650,9 @@ mod tests {
 
     #[test]
     fn recognizes_voice_dismiss_phrases_and_builds_spoken_replies() {
-        assert!(super::is_voice_dismiss_phrase("No, thanks!"));
-        assert!(super::is_voice_dismiss_phrase("  That's all. "));
-        assert!(!super::is_voice_dismiss_phrase("Open Firefox"));
+        assert!(crate::voice::commands::is_voice_dismiss_phrase("No, thanks!"));
+        assert!(crate::voice::commands::is_voice_dismiss_phrase("  That's all. "));
+        assert!(!crate::voice::commands::is_voice_dismiss_phrase("Open Firefox"));
 
         let verified_rec = ServiceTaskRecord {
             task_id: "svc-1".to_owned(),
