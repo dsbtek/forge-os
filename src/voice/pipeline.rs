@@ -346,7 +346,15 @@ pub fn record_ephemeral_wav_with_level(
     stop_flag: &AtomicBool,
     audio_level_out: Option<&AtomicU32>,
 ) -> Result<AudioInput> {
-    let recorders: Vec<&'static str> = ["pw-record", "parecord", "arecord"]
+    let prefer_pulse = std::env::var("PULSE_SERVER")
+        .ok()
+        .is_some_and(|v| v.trim().starts_with("tcp:"));
+    let order: [&'static str; 3] = if prefer_pulse {
+        ["parecord", "pw-record", "arecord"]
+    } else {
+        ["pw-record", "parecord", "arecord"]
+    };
+    let recorders: Vec<&'static str> = order
         .into_iter()
         .filter(|bin| first_on_path(&[*bin]).is_some())
         .collect();
@@ -865,7 +873,15 @@ impl TextToSpeech for GatewayTtsAdapter {
             }
 
             // Ephemeral private playback: write 0600 temp WAV, play, and immediately delete.
-            let Some(player) = first_on_path(&["pw-play", "paplay", "aplay"]) else {
+            let prefer_pulse = std::env::var("PULSE_SERVER")
+                .ok()
+                .is_some_and(|v| v.trim().starts_with("tcp:"));
+            let players: [&'static str; 3] = if prefer_pulse {
+                ["paplay", "pw-play", "aplay"]
+            } else {
+                ["pw-play", "paplay", "aplay"]
+            };
+            let Some(player) = first_on_path(&players) else {
                 bail!(
                     "Gateway TTS synthesized {} bytes, but no local WAV player (pw-play, paplay, aplay) was found; pass --output <path> to save it",
                     wav_bytes.len()
