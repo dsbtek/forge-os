@@ -22,12 +22,15 @@ use crate::{
         loop_engine::{
             run_agent_loop, ToolExecutionOutput, ToolExecutor, ToolPolicyGate, UserClarifier,
         },
-        state::{AgentReport, LoopBudget, TaskState},
+        queue::{LocalDurableQueue, TaskEnvelope},
+        state::{AgentReport, LoopBudget, SubTaskLiveStatus, TaskState},
+        supervisor::run_supervised_task,
         surfaces::{fetch_readonly_url, move_workspace_file, run_os_command, web_search},
         validator::{RiskLevel, ValidatedToolCall},
         verifier::RuntimeTaskVerifier,
+        worker::{SubAgentRuntime, SubAgentRuntimeFactory},
     },
-    config::{ModelProviderSelection, ResolvedModelConfig, Settings},
+    config::{ModelProviderSelection, OrchestratorConfig, ResolvedModelConfig, Settings},
     desktop::{self, DesktopAdapter, PlatformDesktopAdapter, SnapshotRegistry},
     model::{build_model_provider, provider::BoxFuture, EgressClass, ModelClient},
     policy::tool_config::{self, ToolApprovalMode, ToolId},
@@ -77,6 +80,8 @@ pub struct ServiceTaskRecord {
     pub state: TaskState,
     pub created_unix_seconds: u64,
     pub pending_approval: Option<PendingApproval>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtasks: Vec<SubTaskLiveStatus>,
     pub report: Option<AgentReport>,
 }
 
@@ -178,6 +183,7 @@ impl ServiceState {
             state: TaskState::Planning,
             created_unix_seconds: now,
             pending_approval: None,
+            subtasks: Vec::new(),
             report: None,
         };
         {
@@ -641,7 +647,14 @@ async fn run_service_task(
             return;
         }
     };
-    let provider = match build_model_provider(&resolved, payload.cloud_opt_in.unwrap_or(false)) {
+    let orch_cfg = OrchestratorConfig::from_env();
+    let supervisor_resolved =
+        resolved.with_model_override(orch_cfg.supervisor_model_override.as_deref());
+    let subagent_resolved =
+        resolved.with_model_override(orch_cfg.subagent_model_override.as_deref());
+    let cloud_opt_in = payload.cloud_opt_in.unwrap_or(false);
+
+    let provider = match build_model_provider(&supervisor_resolved, cloud_opt_in) {
         Ok(p) => p,
         Err(err) => {
             error!(
@@ -655,36 +668,6 @@ async fn run_service_task(
     };
 
     let policy = tool_config::status().unwrap_or_default();
-    let packages = discover_skill_packages().unwrap_or_default();
-    let model_for_retrieval = match &resolved {
-        ResolvedModelConfig::Local(settings) => ModelClient::new(settings.clone()).ok(),
-        ResolvedModelConfig::Gemini(_) => None,
-    };
-    let retrieved_v2 = retrieve_skills_v2(
-        &payload.task,
-        &packages,
-        model_for_retrieval.as_ref(),
-        &policy,
-        3,
-    )
-    .await;
-
-    let mut selected_skills = Vec::new();
-    let mut selected_packages = Vec::new();
-    let mut loaded_bodies = Vec::new();
-    for item in retrieved_v2 {
-        if item.capability_check.is_allowed() {
-            if let Ok(body) = load_skill_body(&item.package) {
-                selected_skills.push(format!(
-                    "{}@{} (score={:.2})",
-                    item.package.metadata.name, item.package.metadata.version, item.score
-                ));
-                selected_packages.push(item.package);
-                loaded_bodies.push(body);
-            }
-        }
-    }
-
     let budget = LoopBudget {
         max_steps: payload.max_steps.unwrap_or(12).max(1),
         max_wall_clock: Duration::from_secs(payload.max_seconds.unwrap_or(120).max(1)),
@@ -699,38 +682,105 @@ async fn run_service_task(
         .find(|(id, _)| *id == ToolId::UiObserve)
         .map(|(_, mode)| *mode != ToolApprovalMode::Disabled)
         .unwrap_or(false);
-    let verifier = RuntimeTaskVerifier {
-        allow_ui_observation,
-    };
-    let mut clarifier = ServiceClarifier;
-    let mut policy_gate = ServicePolicyGate {
-        state: Arc::clone(&state),
-        task_id: task_id.clone(),
-        cancelled: Arc::clone(&cancelled),
-        approval_response,
-    };
-    let mut executor = ServiceToolExecutor {
-        desktop: PlatformDesktopAdapter,
-        selected_skills: selected_packages,
-        snapshots: SnapshotRegistry::default(),
-        cancelled: Arc::clone(&cancelled),
+    let approval_lock = Arc::new(Mutex::new(()));
+
+    let run_result = if orch_cfg.enabled {
+        let queue: Arc<dyn crate::agent::queue::TaskQueue> = Arc::new(LocalDurableQueue::new_default());
+        let factory: Arc<dyn SubAgentRuntimeFactory> = Arc::new(ServiceSubAgentFactory {
+            state: Arc::clone(&state),
+            parent_task_id: task_id.clone(),
+            subagent_resolved,
+            cloud_opt_in,
+            allow_ui_observation,
+            approval_response: Arc::clone(&approval_response),
+            approval_lock: Arc::clone(&approval_lock),
+        });
+        let mut clarifier = ServiceClarifier;
+        let state_progress = Arc::clone(&state);
+        let tid_progress = task_id.clone();
+        let on_progress: Box<dyn FnMut(Vec<SubTaskLiveStatus>) + Send> = Box::new(move |items| {
+            let mut tasks = state_progress.tasks.lock().unwrap();
+            if let Some(managed) = tasks.get_mut(&tid_progress) {
+                managed.record.subtasks = items;
+            }
+        });
+        run_supervised_task(
+            task_id.clone(),
+            &payload.task,
+            provider.as_ref(),
+            queue,
+            factory,
+            &mut clarifier,
+            budget,
+            orch_cfg.max_concurrency,
+            cancelled,
+            on_progress,
+        )
+        .await
+    } else {
+        let packages = discover_skill_packages().unwrap_or_default();
+        let model_for_retrieval = match &resolved {
+            ResolvedModelConfig::Local(settings) => ModelClient::new(settings.clone()).ok(),
+            ResolvedModelConfig::Gemini(_) => None,
+        };
+        let retrieved_v2 = retrieve_skills_v2(
+            &payload.task,
+            &packages,
+            model_for_retrieval.as_ref(),
+            &policy,
+            3,
+        )
+        .await;
+
+        let mut selected_skills = Vec::new();
+        let mut selected_packages = Vec::new();
+        let mut loaded_bodies = Vec::new();
+        for item in retrieved_v2 {
+            if item.capability_check.is_allowed() {
+                if let Ok(body) = load_skill_body(&item.package) {
+                    selected_skills.push(format!(
+                        "{}@{} (score={:.2})",
+                        item.package.metadata.name, item.package.metadata.version, item.score
+                    ));
+                    selected_packages.push(item.package);
+                    loaded_bodies.push(body);
+                }
+            }
+        }
+        let verifier = RuntimeTaskVerifier {
+            allow_ui_observation,
+        };
+        let mut clarifier = ServiceClarifier;
+        let mut policy_gate = ServicePolicyGate {
+            state: Arc::clone(&state),
+            task_id: task_id.clone(),
+            cancelled: Arc::clone(&cancelled),
+            approval_response,
+            approval_lock,
+        };
+        let mut executor = ServiceToolExecutor {
+            desktop: PlatformDesktopAdapter,
+            selected_skills: selected_packages,
+            snapshots: SnapshotRegistry::default(),
+            cancelled: Arc::clone(&cancelled),
+        };
+        run_agent_loop(
+            task_id.clone(),
+            &payload.task,
+            selected_skills,
+            &loaded_bodies,
+            provider.as_ref(),
+            &mut policy_gate,
+            &mut executor,
+            &verifier,
+            &mut clarifier,
+            budget,
+            cancelled,
+        )
+        .await
     };
 
-    match run_agent_loop(
-        task_id.clone(),
-        &payload.task,
-        selected_skills,
-        &loaded_bodies,
-        provider.as_ref(),
-        &mut policy_gate,
-        &mut executor,
-        &verifier,
-        &mut clarifier,
-        budget,
-        cancelled,
-    )
-    .await
-    {
+    match run_result {
         Ok(report) => {
             if let Err(err) = append_audit_entries(&report.audit_entries) {
                 warn!(
@@ -787,9 +837,85 @@ fn mark_task_failed(state: &ServiceState, task_id: &str, message: String) {
             last_gateway_meta: None,
             selected_skills: vec![],
             verification_evidence: vec![],
+            subtasks: vec![],
             trace: crate::trace::ExecutionTrace::new(),
             audit_entries: vec![],
         });
+    }
+}
+
+struct ServiceSubAgentFactory {
+    state: Arc<ServiceState>,
+    parent_task_id: String,
+    subagent_resolved: ResolvedModelConfig,
+    cloud_opt_in: bool,
+    allow_ui_observation: bool,
+    approval_response: Arc<Mutex<Option<ApprovalAction>>>,
+    approval_lock: Arc<Mutex<()>>,
+}
+
+impl SubAgentRuntimeFactory for ServiceSubAgentFactory {
+    fn build_runtime<'a>(
+        &'a self,
+        envelope: &'a TaskEnvelope,
+        cancelled: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, Result<SubAgentRuntime>> {
+        Box::pin(async move {
+            let provider = build_model_provider(&self.subagent_resolved, self.cloud_opt_in)?;
+            let policy = tool_config::status().unwrap_or_default();
+            let packages = discover_skill_packages().unwrap_or_default();
+            let model_for_retrieval = match &self.subagent_resolved {
+                ResolvedModelConfig::Local(settings) => ModelClient::new(settings.clone()).ok(),
+                ResolvedModelConfig::Gemini(_) => None,
+            };
+            let retrieved_v2 = retrieve_skills_v2(
+                &envelope.instruction,
+                &packages,
+                model_for_retrieval.as_ref(),
+                &policy,
+                3,
+            )
+            .await;
+
+            let mut selected_skills = Vec::new();
+            let mut selected_packages = Vec::new();
+            let mut loaded_skill_bodies = Vec::new();
+            for item in retrieved_v2 {
+                if item.capability_check.is_allowed() {
+                    if let Ok(body) = load_skill_body(&item.package) {
+                        selected_skills.push(format!(
+                            "{}@{} (score={:.2})",
+                            item.package.metadata.name, item.package.metadata.version, item.score
+                        ));
+                        selected_packages.push(item.package);
+                        loaded_skill_bodies.push(body);
+                    }
+                }
+            }
+
+            Ok(SubAgentRuntime {
+                provider,
+                policy_gate: Box::new(ServicePolicyGate {
+                    state: Arc::clone(&self.state),
+                    task_id: self.parent_task_id.clone(),
+                    cancelled: Arc::clone(&cancelled),
+                    approval_response: Arc::clone(&self.approval_response),
+                    approval_lock: Arc::clone(&self.approval_lock),
+                }),
+                executor: Box::new(ServiceToolExecutor {
+                    desktop: PlatformDesktopAdapter,
+                    selected_skills: selected_packages,
+                    snapshots: SnapshotRegistry::default(),
+                    cancelled,
+                }),
+                verifier: Box::new(RuntimeTaskVerifier {
+                    allow_ui_observation: self.allow_ui_observation,
+                }),
+                clarifier: Box::new(ServiceClarifier),
+                selected_skills,
+                loaded_skill_bodies,
+            })
+        })
     }
 }
 
@@ -798,6 +924,7 @@ struct ServicePolicyGate {
     task_id: String,
     cancelled: Arc<AtomicBool>,
     approval_response: Arc<Mutex<Option<ApprovalAction>>>,
+    approval_lock: Arc<Mutex<()>>,
 }
 
 impl ToolPolicyGate for ServicePolicyGate {
@@ -815,6 +942,8 @@ impl ToolPolicyGate for ServicePolicyGate {
             ToolApprovalMode::Disabled => Ok(AuditDecision::DeniedByPolicy),
             ToolApprovalMode::Auto if risk != RiskLevel::High => Ok(AuditDecision::AutoApproved),
             ToolApprovalMode::Ask | ToolApprovalMode::Auto => {
+                // Serialize approval prompts across concurrent sub-agents so only one prompt is active.
+                let _approval_guard = self.approval_lock.lock().unwrap();
                 // Expose pending approval over IPC and wait for client response.
                 {
                     *self.approval_response.lock().unwrap() = None;
@@ -1988,6 +2117,7 @@ mod tests {
                             state: TaskState::Executing,
                             created_unix_seconds: 100 + i as u64,
                             pending_approval: None,
+                            subtasks: Vec::new(),
                             report: None,
                         },
                         cancelled: Arc::new(AtomicBool::new(false)),
@@ -2075,6 +2205,7 @@ mod tests {
             state: TaskState::Verified,
             created_unix_seconds: 1,
             pending_approval: None,
+            subtasks: Vec::new(),
             report: None,
         };
         assert!(super::build_spoken_task_reply(&verified_rec).contains("Anything else?"));

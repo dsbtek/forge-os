@@ -622,6 +622,70 @@ pub fn select_tools_for_task(
         .collect()
 }
 
+/// Return the strictly scoped tool catalog for a specialized Sub-Agent role.
+pub fn select_tools_for_role(
+    role: super::state::SubAgentRole,
+    task: &str,
+    policy: &[(ToolId, ToolApprovalMode)],
+    has_skill_references: bool,
+    has_skill_recipes: bool,
+    has_selected_skills: bool,
+) -> Vec<ToolDefinition> {
+    use super::state::SubAgentRole;
+
+    if role == SubAgentRole::General {
+        return select_tools_for_task(
+            task,
+            policy,
+            has_skill_references,
+            has_skill_recipes,
+            has_selected_skills,
+        );
+    }
+
+    let all = catalog_tool_definitions_for_policy(policy, has_skill_references, has_skill_recipes);
+    all.into_iter()
+        .filter(|def| {
+            let name = def.function.name.as_str();
+            if matches!(name, "task.complete" | "task.ask_user" | "skill.read_reference") {
+                return true;
+            }
+            match role {
+                SubAgentRole::Workspace => matches!(
+                    name,
+                    "workspace.read" | "workspace.write" | "fs.move" | "shell.run" | "recipe.run"
+                ),
+                SubAgentRole::Research => matches!(
+                    name,
+                    "web.search" | "net.fetch" | "skill.create_draft"
+                ),
+                SubAgentRole::Desktop => matches!(
+                    name,
+                    "app.launch"
+                        | "app.attach"
+                        | "browser.navigate"
+                        | "ui.snapshot"
+                        | "ui.click"
+                        | "ui.type"
+                        | "ui.key"
+                        | "ui.scroll"
+                        | "ui.select"
+                        | "ui.focus"
+                        | "ui.screenshot"
+                        | "input.type_human"
+                        | "input.key"
+                        | "input.mouse_move"
+                        | "input.mouse_click"
+                        | "input.mouse_scroll"
+                        | "recipe.run"
+                ),
+                SubAgentRole::Mcp => name == "mcp.call",
+                SubAgentRole::General => true,
+            }
+        })
+        .collect()
+}
+
 pub fn catalog_tool_definitions_for_policy(
     policy: &[(ToolId, ToolApprovalMode)],
     has_skill_references: bool,

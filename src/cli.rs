@@ -18,18 +18,21 @@ use crate::{
         loop_engine::{
             run_agent_loop, ToolExecutionOutput, ToolExecutor, ToolPolicyGate, UserClarifier,
         },
+        queue::{LocalDurableQueue, TaskEnvelope},
         state::LoopBudget,
+        supervisor::run_supervised_task,
         surfaces::{
             fetch_readonly_url, move_workspace_file, platform_compatibility_matrix, run_os_command,
             web_search,
         },
         validator::{RiskLevel, ValidatedToolCall},
         verifier::RuntimeTaskVerifier,
+        worker::{SubAgentRuntime, SubAgentRuntimeFactory},
     },
     config::{
         Cli, Command, DraftsCommand, HistoryCommand, LearningCommand, McpCommand, MemoryCommand,
-        PolicyCommand, ResolvedModelConfig, ServiceCommand, Settings, SkillsV2Command,
-        VoiceCommand,
+        OrchestratorConfig, PolicyCommand, ResolvedModelConfig, ServiceCommand, Settings,
+        SkillsV2Command, VoiceCommand,
     },
     desktop::{
         self, DesktopAdapter, LaunchTarget, PlatformDesktopAdapter, SemanticEvent, SnapshotRegistry,
@@ -1101,47 +1104,14 @@ pub async fn run() -> Result<()> {
                 &cli.gemini_base_url,
                 &cli.gemini_model,
             )?;
-            let provider = build_model_provider(&resolved, cloud_opt_in)?;
+            let orch_cfg = OrchestratorConfig::from_env();
+            let supervisor_resolved =
+                resolved.with_model_override(orch_cfg.supervisor_model_override.as_deref());
+            let subagent_resolved =
+                resolved.with_model_override(orch_cfg.subagent_model_override.as_deref());
+            let provider = build_model_provider(&supervisor_resolved, cloud_opt_in)?;
 
-            // Level 1 progressive disclosure: retrieve v2 skills by metadata only & check policy.
             let policy = tool_config::status()?;
-            let packages = discover_skill_packages().unwrap_or_default();
-            let model_for_retrieval = match &resolved {
-                ResolvedModelConfig::Local(settings) => ModelClient::new(settings.clone()).ok(),
-                ResolvedModelConfig::Gemini(_) => None,
-            };
-            let retrieved_v2 = retrieve_skills_v2(
-                &task,
-                &packages,
-                model_for_retrieval.as_ref(),
-                &policy,
-                3,
-            )
-            .await;
-
-            let mut selected_skills = Vec::new();
-            let mut selected_packages = Vec::new();
-            let mut loaded_bodies = Vec::new();
-            for item in retrieved_v2 {
-                if item.capability_check.is_allowed() {
-                    if let Ok(body) = load_skill_body(&item.package) {
-                        selected_skills.push(format!(
-                            "{}@{} (score={:.2})",
-                            item.package.metadata.name, item.package.metadata.version, item.score
-                        ));
-                        selected_packages.push(item.package);
-                        loaded_bodies.push(body);
-                    }
-                } else {
-                    eprintln!(
-                        "Refused skill {}@{}: {:?}",
-                        item.package.metadata.name,
-                        item.package.metadata.version,
-                        item.capability_check
-                    );
-                }
-            }
-
             let cancelled = Arc::new(AtomicBool::new(false));
             let cancel_flag = Arc::clone(&cancelled);
             tokio::spawn(async move {
@@ -1171,26 +1141,91 @@ pub async fn run() -> Result<()> {
                 .find(|(id, _)| *id == ToolId::UiObserve)
                 .map(|(_, mode)| *mode != ToolApprovalMode::Disabled)
                 .unwrap_or(false);
-            let verifier = RuntimeTaskVerifier {
-                allow_ui_observation,
+
+            let report = if orch_cfg.enabled {
+                let queue: Arc<dyn crate::agent::queue::TaskQueue> =
+                    Arc::new(LocalDurableQueue::new_default());
+                let factory: Arc<dyn SubAgentRuntimeFactory> = Arc::new(CliSubAgentFactory {
+                    subagent_resolved,
+                    cloud_opt_in,
+                    allow_ui_observation,
+                });
+                let mut clarifier = CliUserClarifier;
+                run_supervised_task(
+                    task_id,
+                    &task,
+                    provider.as_ref(),
+                    queue,
+                    factory,
+                    &mut clarifier,
+                    budget,
+                    orch_cfg.max_concurrency,
+                    cancelled,
+                    Box::new(|_| {}),
+                )
+                .await?
+            } else {
+                // Level 1 progressive disclosure: retrieve v2 skills by metadata only & check policy.
+                let packages = discover_skill_packages().unwrap_or_default();
+                let model_for_retrieval = match &resolved {
+                    ResolvedModelConfig::Local(settings) => ModelClient::new(settings.clone()).ok(),
+                    ResolvedModelConfig::Gemini(_) => None,
+                };
+                let retrieved_v2 = retrieve_skills_v2(
+                    &task,
+                    &packages,
+                    model_for_retrieval.as_ref(),
+                    &policy,
+                    3,
+                )
+                .await;
+
+                let mut selected_skills = Vec::new();
+                let mut selected_packages = Vec::new();
+                let mut loaded_bodies = Vec::new();
+                for item in retrieved_v2 {
+                    if item.capability_check.is_allowed() {
+                        if let Ok(body) = load_skill_body(&item.package) {
+                            selected_skills.push(format!(
+                                "{}@{} (score={:.2})",
+                                item.package.metadata.name,
+                                item.package.metadata.version,
+                                item.score
+                            ));
+                            selected_packages.push(item.package);
+                            loaded_bodies.push(body);
+                        }
+                    } else {
+                        eprintln!(
+                            "Refused skill {}@{}: {:?}",
+                            item.package.metadata.name,
+                            item.package.metadata.version,
+                            item.capability_check
+                        );
+                    }
+                }
+
+                let verifier = RuntimeTaskVerifier {
+                    allow_ui_observation,
+                };
+                let mut clarifier = CliUserClarifier;
+                let mut policy_gate = CliPolicyGate;
+                let mut executor = CliToolExecutor::new(selected_packages);
+                run_agent_loop(
+                    task_id,
+                    &task,
+                    selected_skills,
+                    &loaded_bodies,
+                    provider.as_ref(),
+                    &mut policy_gate,
+                    &mut executor,
+                    &verifier,
+                    &mut clarifier,
+                    budget,
+                    cancelled,
+                )
+                .await?
             };
-            let mut clarifier = CliUserClarifier;
-            let mut policy_gate = CliPolicyGate;
-            let mut executor = CliToolExecutor::new(selected_packages);
-            let report = run_agent_loop(
-                task_id,
-                &task,
-                selected_skills,
-                &loaded_bodies,
-                provider.as_ref(),
-                &mut policy_gate,
-                &mut executor,
-                &verifier,
-                &mut clarifier,
-                budget,
-                cancelled,
-            )
-            .await?;
 
             if let Err(err) = append_audit_entries(&report.audit_entries) {
                 eprintln!("Warning: could not persist audit entries: {err}");
@@ -1252,6 +1287,68 @@ pub async fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+struct CliSubAgentFactory {
+    subagent_resolved: ResolvedModelConfig,
+    cloud_opt_in: bool,
+    allow_ui_observation: bool,
+}
+
+impl SubAgentRuntimeFactory for CliSubAgentFactory {
+    fn build_runtime<'a>(
+        &'a self,
+        envelope: &'a TaskEnvelope,
+        _cancelled: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, Result<SubAgentRuntime>> {
+        Box::pin(async move {
+            let provider = build_model_provider(&self.subagent_resolved, self.cloud_opt_in)?;
+            let policy = tool_config::status().unwrap_or_default();
+            let packages = discover_skill_packages().unwrap_or_default();
+            let model_for_retrieval = match &self.subagent_resolved {
+                ResolvedModelConfig::Local(settings) => ModelClient::new(settings.clone()).ok(),
+                ResolvedModelConfig::Gemini(_) => None,
+            };
+            let retrieved_v2 = retrieve_skills_v2(
+                &envelope.instruction,
+                &packages,
+                model_for_retrieval.as_ref(),
+                &policy,
+                3,
+            )
+            .await;
+
+            let mut selected_skills = Vec::new();
+            let mut selected_packages = Vec::new();
+            let mut loaded_skill_bodies = Vec::new();
+            for item in retrieved_v2 {
+                if item.capability_check.is_allowed() {
+                    if let Ok(body) = load_skill_body(&item.package) {
+                        selected_skills.push(format!(
+                            "{}@{} (score={:.2})",
+                            item.package.metadata.name,
+                            item.package.metadata.version,
+                            item.score
+                        ));
+                        selected_packages.push(item.package);
+                        loaded_skill_bodies.push(body);
+                    }
+                }
+            }
+
+            Ok(SubAgentRuntime {
+                provider,
+                policy_gate: Box::new(CliPolicyGate),
+                executor: Box::new(CliToolExecutor::new(selected_packages)),
+                verifier: Box::new(RuntimeTaskVerifier {
+                    allow_ui_observation: self.allow_ui_observation,
+                }),
+                clarifier: Box::new(CliUserClarifier),
+                selected_skills,
+                loaded_skill_bodies,
+            })
+        })
+    }
 }
 
 struct CliPolicyGate;

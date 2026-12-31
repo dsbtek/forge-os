@@ -21,9 +21,10 @@ use crate::{
 
 use super::{
     audit::{AuditDecision, AuditEntry},
-    state::{AgentReport, LoopBudget, TaskState},
+    state::{AgentReport, LoopBudget, SubAgentRole, TaskState},
     validator::{
-        select_tools_for_task, validate_tool_call, RiskLevel, ValidatedToolCall,
+        select_tools_for_role, select_tools_for_task, validate_tool_call, RiskLevel,
+        ValidatedToolCall,
     },
     verifier::{
         derive_checks, TaskVerifier, VerificationCheckEvidence, VerificationContext,
@@ -69,11 +70,44 @@ pub async fn run_agent_loop(
     budget: LoopBudget,
     cancelled: Arc<AtomicBool>,
 ) -> Result<AgentReport> {
+    run_agent_loop_with_role(
+        task_id,
+        task,
+        selected_skills,
+        loaded_skill_bodies,
+        provider,
+        policy_gate,
+        executor,
+        verifier,
+        clarifier,
+        budget,
+        cancelled,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_loop_with_role(
+    task_id: String,
+    task: &str,
+    selected_skills: Vec<String>,
+    loaded_skill_bodies: &[SkillV2Body],
+    provider: &dyn ModelProvider,
+    policy_gate: &mut dyn ToolPolicyGate,
+    executor: &mut dyn ToolExecutor,
+    verifier: &dyn TaskVerifier,
+    clarifier: &mut dyn UserClarifier,
+    budget: LoopBudget,
+    cancelled: Arc<AtomicBool>,
+    role: Option<SubAgentRole>,
+) -> Result<AgentReport> {
     let loop_span = info_span!(
         "agent.loop",
         task_id = %task_id,
         provider_id = provider.provider_id(),
         provider_kind = ?provider.kind(),
+        role = role.map(SubAgentRole::as_str).unwrap_or("single"),
         selected_skills = selected_skills.len(),
     );
     async move {
@@ -89,6 +123,7 @@ pub async fn run_agent_loop(
             clarifier,
             budget,
             cancelled,
+            role,
         )
         .await?;
         info!(
@@ -120,6 +155,7 @@ async fn run_agent_loop_inner(
     clarifier: &mut dyn UserClarifier,
     budget: LoopBudget,
     cancelled: Arc<AtomicBool>,
+    role: Option<SubAgentRole>,
 ) -> Result<AgentReport> {
     let started = Instant::now();
     info!(
@@ -158,14 +194,30 @@ async fn run_agent_loop_inner(
     );
 
     let policy = crate::policy::tool_config::status().unwrap_or_default();
-    let tools = select_tools_for_task(
-        task,
-        &policy,
-        !loaded_skill_bodies.is_empty(),
-        false,
-        !selected_skills.is_empty(),
-    );
-    let system_prompt = build_agent_system_prompt(&selected_skills, loaded_skill_bodies);
+    let tools = match role {
+        Some(r) => select_tools_for_role(
+            r,
+            task,
+            &policy,
+            !loaded_skill_bodies.is_empty(),
+            false,
+            !selected_skills.is_empty(),
+        ),
+        None => select_tools_for_task(
+            task,
+            &policy,
+            !loaded_skill_bodies.is_empty(),
+            false,
+            !selected_skills.is_empty(),
+        ),
+    };
+    let mut system_prompt = build_agent_system_prompt(&selected_skills, loaded_skill_bodies);
+    if let Some(r) = role {
+        system_prompt.push_str(&format!(
+            "\n\nSub-agent role: `{}`. Focus strictly on completing your assigned subtask using your scoped tools and skills, then call `task.complete` with a concise, factual summary of what you achieved or observed.",
+            r.as_str()
+        ));
+    }
     let mut messages = vec![
         AgentChatMessage::system(system_prompt),
         AgentChatMessage::user(task),
@@ -991,6 +1043,7 @@ impl ReportBuilder {
             last_gateway_meta: self.last_gateway_meta.clone(),
             selected_skills: self.selected_skills.clone(),
             verification_evidence,
+            subtasks: Vec::new(),
             trace,
             audit_entries,
         }

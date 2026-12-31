@@ -351,6 +351,7 @@ mod tests {
                 passed: true,
                 detail: "Firefox window verified".to_owned(),
             }],
+            subtasks: vec![],
             trace: ExecutionTrace::new(),
             audit_entries: vec![AuditEntry::now(
                 "task-42",

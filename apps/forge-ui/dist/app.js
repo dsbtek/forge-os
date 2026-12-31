@@ -40,6 +40,21 @@ function renderTaskCard(task) {
   const summary = task.report?.summary ? `<div class="small muted">${escapeHtml(task.report.summary)}</div>` : '';
   const reason = task.report?.reason ? `<div class="small" style="color:var(--warning)">Detail: ${escapeHtml(task.report.reason)}</div>` : '';
   const question = task.report?.pending_question ? `<div class="small" style="color:var(--primary)">Question: ${escapeHtml(task.report.pending_question)}</div>` : '';
+  const subtasksList = (task.report?.subtasks && task.report.subtasks.length)
+    ? task.report.subtasks
+    : (task.subtasks || []);
+  const subtasksHtml = subtasksList.length
+    ? `<div class="subtask-list" style="margin-top:6px;padding-left:10px;border-left:2px solid var(--border)">
+         ${subtasksList.map((st) => `
+           <div class="small" style="margin:3px 0">
+             <span class="badge badge-info">${escapeHtml(st.role)}</span>
+             <span class="badge ${badgeClass(st.status)}">${escapeHtml(st.status)}</span>
+             <strong>${escapeHtml(st.subtask_id)}</strong>
+             ${st.summary ? `<span class="muted"> — ${escapeHtml(st.summary)}</span>` : ''}
+           </div>
+         `).join('')}
+       </div>`
+    : '';
   return `<div class="list-item">
     <div class="row-between">
       <strong>${escapeHtml(task.task_id)}</strong>
@@ -48,6 +63,7 @@ function renderTaskCard(task) {
     ${summary}
     ${reason}
     ${question}
+    ${subtasksHtml}
     ${approvalHtml}
   </div>`;
 }

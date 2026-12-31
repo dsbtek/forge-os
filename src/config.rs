@@ -667,6 +667,71 @@ impl ResolvedModelConfig {
             Self::Gemini(g) => format!("gemini:{}", g.model),
         }
     }
+
+    /// Clone this resolved configuration while optionally overriding the model name
+    /// (used for `SUPERVISOR_MODEL` / `SUBAGENT_MODEL`).
+    pub fn with_model_override(&self, model_override: Option<&str>) -> Self {
+        let trimmed = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (self, trimmed) {
+            (Self::Local(s), Some(m)) => {
+                let mut copy = s.clone();
+                copy.model = m.to_owned();
+                Self::Local(copy)
+            }
+            (Self::Gemini(g), Some(m)) => {
+                let mut copy = g.clone();
+                copy.model = m.to_owned();
+                Self::Gemini(copy)
+            }
+            _ => self.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrchestratorConfig {
+    pub enabled: bool,
+    pub max_concurrency: usize,
+    pub supervisor_model_override: Option<String>,
+    pub subagent_model_override: Option<String>,
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_concurrency: 2,
+            supervisor_model_override: None,
+            subagent_model_override: None,
+        }
+    }
+}
+
+impl OrchestratorConfig {
+    pub fn from_env() -> Self {
+        let enabled = match env::var("FORGEOS_ORCHESTRATOR") {
+            Ok(v) => {
+                let t = v.trim().to_ascii_lowercase();
+                !matches!(t.as_str(), "0" | "false" | "off" | "no" | "disabled")
+            }
+            Err(_) => true,
+        };
+        let max_concurrency = env::var("FORGEOS_SUBAGENT_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 4))
+            .unwrap_or(2);
+        let supervisor_model_override = read_optional_env("SUPERVISOR_MODEL").ok().flatten();
+        let subagent_model_override = read_optional_env("SUBAGENT_MODEL").ok().flatten();
+        Self {
+            enabled,
+            max_concurrency,
+            supervisor_model_override,
+            subagent_model_override,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
